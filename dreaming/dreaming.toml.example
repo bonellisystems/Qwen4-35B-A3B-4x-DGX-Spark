@@ -1,0 +1,38 @@
+# Qwen4-35B-A3B 4x DGX Spark (DP=4) Nighttime Dreaming Configuration
+# Copy to ~/qwen4/dreaming.toml
+
+[general]
+# Default Tier 2: Episodic Memory + KV Pre-Warm + Router Calibration + DFlash2 & GB10 Clock Canary (0.0s downtime)
+tier = 2
+# Tier 3 is opt-in; on 4x DP=4 you can drain 1 Spark while 3 peers continue serving for zero-downtime rolling updates
+tier3_opt_in = false
+schedule_time = "02:30"
+idle_min_seconds = 300
+
+[cluster]
+router_url = "http://127.0.0.1:8080"
+model_alias = "qwen4-35b-a3b"
+loop_alias = "qwen4-35b-a3b-loop"
+max_alias = "qwen4-35b-a3b-max"
+num_sparks = 4
+
+[paths]
+state_dir = "~/qwen4/state"
+traces_dir = "~/qwen4/state/traces"
+memory_dir = "~/qwen4/state/memory"
+reports_dir = "~/qwen4/state/reports"
+adapters_dir = "~/qwen4/state/adapters"
+bench_script = "~/qwen4/rtx5090-ref/bench/bench_baseline.py"
+python_bin = "~/qwen4/basalt/.venv/bin/python"
+
+[tier1]
+prewarm_kv_cache = true
+max_prewarm_prefixes = 12
+
+[tier2]
+run_canary = true
+min_canary_tok_s = 80.0
+
+[tier3]
+gate_model_alias = "qwen4-35b-a3b-loop"
+min_51check_score = 51

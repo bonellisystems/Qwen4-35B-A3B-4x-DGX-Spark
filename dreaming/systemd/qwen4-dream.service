@@ -1,0 +1,9 @@
+[Unit]
+Description=Qwen4-35B-A3B DGX Spark Nighttime Dreaming (Default Tier 2, Zero Downtime)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/qwen4/basalt/.venv/bin/python %h/qwen4/repo/dreaming/qwen4_dream.py run
+Nice=15
+IOSchedulingClass=idle

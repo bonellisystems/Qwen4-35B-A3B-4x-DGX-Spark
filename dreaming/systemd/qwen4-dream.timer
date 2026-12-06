@@ -1,0 +1,10 @@
+[Unit]
+Description=Nightly schedule for Qwen4-35B-A3B DGX Spark Dreaming (02:30 local)
+
+[Timer]
+OnCalendar=*-*-* 02:30:00
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

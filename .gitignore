@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*.log
+*.part
+.venv/
+state/
+models/
+results/
+spark_*.env
+dreaming.toml
+nccl-graph-*.xml
