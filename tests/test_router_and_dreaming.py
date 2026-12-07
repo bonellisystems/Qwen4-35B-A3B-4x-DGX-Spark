@@ -98,7 +98,7 @@ class TestRouterInvariants(unittest.TestCase):
         self.assertFalse(p2_loop["chat_template_kwargs"]["enable_thinking"])
         self.assertEqual(p2_loop["max_tokens"], 512)
 
-        # Max-IQ -max forces Pass 1 + Pass 2 high thinking and >=2048 token budget
+        # Max-IQ -max forces Pass 1 (medium) + Pass 2 (high) structured thinking with >=3072 cap & 1536 reasoning budget
         max_req = {
             "model": "qwen4-35b-a3b-max",
             "messages": base_msg,
@@ -109,11 +109,19 @@ class TestRouterInvariants(unittest.TestCase):
         p1_max = R._build_pass1_body(max_req)
         p2_max = R._build_pass2_body(max_req, "96", "")
         self.assertTrue(p1_max["chat_template_kwargs"]["enable_thinking"])
-        self.assertEqual(p1_max["reasoning_effort"], "high")
-        self.assertGreaterEqual(p1_max["max_tokens"], 2048)
+        self.assertEqual(p1_max["reasoning_effort"], "medium")
+        self.assertGreaterEqual(p1_max["max_tokens"], 3072)
+        self.assertEqual(p1_max["reasoning_budget_tokens"], 1536)
         self.assertTrue(p2_max["chat_template_kwargs"]["enable_thinking"])
         self.assertEqual(p2_max["reasoning_effort"], "high")
-        self.assertGreaterEqual(p2_max["max_tokens"], 2048)
+        self.assertGreaterEqual(p2_max["max_tokens"], 3072)
+        self.assertEqual(p2_max["reasoning_budget_tokens"], 1536)
+
+        # Fast -loop enables bounded low-effort thinking (384 tok) on Pass 2 only when Pass 1 contains code
+        p2_code = R._build_pass2_body(loop_req, "```python\ndef f(): return 1\n```", "")
+        self.assertTrue(p2_code["chat_template_kwargs"]["enable_thinking"])
+        self.assertEqual(p2_code["reasoning_effort"], "low")
+        self.assertEqual(p2_code["reasoning_budget_tokens"], 384)
 
     def test_pass2_truncation_guard_preserves_clean_pass1(self):
         router = R.SparkClusterRouter(["http://s1:8091"])

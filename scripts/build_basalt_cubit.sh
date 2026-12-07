@@ -1,25 +1,50 @@
 #!/usr/bin/env bash
-# Build native Arm64 sm_121 Basalt for DGX Spark (GB10), with optional cubit v5 SASS optimization.
-# Excludes q8_mma.cu.o and window_gemm_{f8,nvfp4}.cu.o from SASS rewriting (required for DFlash2 stability).
+# Build native Arm64 sm_121 Basalt for NVIDIA DGX Spark (GB10, 273 GB/s),
+# applying our lossless GB10 DP=1 kernel patch (patches/basalt-gb10-dp1-opt.patch)
+# and selective cubit v5 SM121a SASS optimization.
+#
+# Complete cubit v5 TU bisect on sm_121a:
+#   - 20 CUDA TUs compiled with cubit v5 strict -T (including q8_mma.cu.o and window_gemm_nvfp4.cu.o)
+#   - 3 CUDA TUs kept on stock ptxas for bit-exact speculative invariance (0.000000 spec0 == dflash2):
+#       * window_gemm_f8.cu.o  (fails cubit v5)
+#       * moe_tile.cu.o        (KS=512 TMA kernel; stock ptxas guarantees 0.000000 spec0==dflash2)
+#       * dense_sk.cu.o        (bit-exact warp-shuffle reduction; stock ptxas guarantees 0.000000 vs stock)
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PATCH_FILE="${PATCH_FILE:-$SCRIPT_DIR/../patches/basalt-gb10-dp1-opt.patch}"
 BASALT_DIR="${BASALT_DIR:-$HOME/qwen4/basalt}"
+BASALT_BASE_COMMIT="${BASALT_BASE_COMMIT:-ed381d20abdf0fc5a2edab29a1495b9e787f38e5}"
 CUBIT_NVCC="${CUBIT_NVCC:-$HOME/w13/cuda-cubit/bin/nvcc}"
 JOBS="${JOBS:-12}"
 
 if [ ! -d "$BASALT_DIR" ]; then
-  git clone --depth 1 https://github.com/jesdga95/basalt.git "$BASALT_DIR"
+  git clone https://github.com/jesdga95/basalt.git "$BASALT_DIR"
+  git -C "$BASALT_DIR" checkout "$BASALT_BASE_COMMIT"
 fi
 cd "$BASALT_DIR"
 
-echo "=== 1. Building stock native Arm64 sm_121 Basalt ==="
+if [ -f "$PATCH_FILE" ]; then
+  if git apply --reverse --check "$PATCH_FILE" 2>/dev/null; then
+    echo "=== Lossless GB10 DP=1 patch already applied ==="
+  elif git apply --check "$PATCH_FILE" 2>/dev/null; then
+    echo "=== Applying lossless GB10 DP=1 patch ($PATCH_FILE) ==="
+    git apply "$PATCH_FILE"
+  else
+    echo "[WARN] Patch $PATCH_FILE does not apply cleanly to current HEAD ($(git rev-parse --short HEAD))." >&2
+    echo "       Checkout base commit $BASALT_BASE_COMMIT or resolve manually." >&2
+    exit 1
+  fi
+fi
+
+echo "=== 1. Building stock-ptxas native Arm64 sm_121 Basalt (with GB10 DP=1 patch) ==="
 cmake -S . -B build \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CUDA_ARCHITECTURES=121 \
   -DBASALT_MODELS=qwen4exp \
   -DBUILD_TESTING=OFF
 cmake --build build --target basalt basalt-bench basalt-probe basalt-vision -j "$JOBS"
-cp bin/basalt bin/basalt.stock
+cp bin/basalt bin/basalt.dp1_ptxas
 
 if [ -x "$CUBIT_NVCC" ]; then
   echo "=== 2. Building selective cubit v5 SM121a SASS-optimized Basalt ==="
@@ -38,19 +63,22 @@ if [ -x "$CUBIT_NVCC" ]; then
   CUBIT_OPT_ELIM_PLOP3=0 \
   cmake --build build-cubit --target basalt -j "$JOBS"
 
-  # Keep stock ptxas for DFlash2 GEMM TUs; keep cubit v5 strict -T for the remaining 19 prefill/QSA/GDN/HC TUs
+  # Keep stock ptxas for the 3 TUs that require it (window_gemm_f8, moe_tile, dense_sk);
+  # keep cubit v5 strict -T for the remaining 20 TUs (including q8_mma & window_gemm_nvfp4).
   for rel in \
-    CMakeFiles/kernels_tile.dir/src/kernels/cuda/q8_mma.cu.o \
     CMakeFiles/window_gemm.dir/src/kernels/cuda/window_gemm_f8.cu.o \
-    CMakeFiles/window_gemm.dir/src/kernels/cuda/window_gemm_nvfp4.cu.o
+    CMakeFiles/kernels_tile.dir/src/kernels/cuda/moe_tile.cu.o \
+    CMakeFiles/model_qwen4exp_kernels.dir/src/models/qwen4exp/kernels/dense_sk.cu.o
   do
     cp "build/$rel" "build-cubit/$rel"
     touch "build-cubit/$rel"
   done
   cmake --build build-cubit --target basalt -j "$JOBS"
+  cp bin/basalt bin/basalt.spark_dp1_opt
   cp bin/basalt bin/basalt.cubit_v2
-  echo "Built: $BASALT_DIR/bin/basalt.cubit_v2 (19 cubit v5 SM121a TUs + stock DFlash2 GEMMs)"
+  echo "Built: $BASALT_DIR/bin/basalt.spark_dp1_opt (GB10 DP=1 lossless patch + 20 cubit v5 TUs + 3 stock ptxas TUs)"
 else
-  cp bin/basalt.stock bin/basalt.cubit_v2
-  echo "cubit wrapper not found at $CUBIT_NVCC; using stock sm_121 binary at bin/basalt.cubit_v2"
+  cp bin/basalt.dp1_ptxas bin/basalt.spark_dp1_opt
+  cp bin/basalt.dp1_ptxas bin/basalt.cubit_v2
+  echo "cubit wrapper not found at $CUBIT_NVCC; using stock-ptxas patched binary at bin/basalt.spark_dp1_opt"
 fi

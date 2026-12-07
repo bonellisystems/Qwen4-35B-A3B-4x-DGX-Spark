@@ -43,14 +43,27 @@ def strip_code(txt: str) -> str:
     return m.group(1) if m else txt
 
 
-def run_py(code: str, test_src: str) -> tuple[bool, str]:
+def run_py(code: str, test_src: str, timeout_s: int = 15) -> tuple[bool, str]:
+    import signal
+
+    def _on_alarm(_signum, _frame):
+        raise TimeoutError(f"execution timed out after {timeout_s}s")
+
     ns: dict = {}
+    has_alarm = hasattr(signal, "SIGALRM")
+    prev = signal.signal(signal.SIGALRM, _on_alarm) if has_alarm else None
     try:
+        if has_alarm:
+            signal.alarm(timeout_s)
         exec(strip_code(code), ns)
         exec(test_src, ns)
         return True, ""
     except Exception as e:
         return False, f"{type(e).__name__}: {e}"
+    finally:
+        if has_alarm:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, prev)
 
 
 CODE_TASKS = [

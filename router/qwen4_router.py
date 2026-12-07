@@ -46,7 +46,8 @@ LOOP_VERIFY_SYSTEM = (
     "edge cases: empty inputs, boundary indices, nested quotes/strings/escapes, duplicates, preconditions, "
     "graph/index membership, and KeyError/IndexError) before finalizing.\n"
     "2. For strict formatting / instruction following: count sentences, lines, bullets, columns, "
-    "check acrostic initials character-by-character, verify exact numeric sort order (ascending vs descending), "
+    "check acrostic first characters literally (preserving digits/symbols as literal leading characters "
+    "rather than spelling them out as words), verify exact numeric sort order (ascending vs descending), "
     "and ensure no extra markdown fences or chatter if raw output was requested.\n"
     "3. For math/logic/MCQ: re-verify arithmetic, recurrence/formula steps, units, and exact requested final answer format.\n"
     "4. Output ONLY the final verified answer that directly answers the original user prompt — "
@@ -297,13 +298,21 @@ def _build_pass2_body(orig_payload: dict[str, Any], pass1_content: str, pass1_re
     orig_max = int(orig_payload.get("max_tokens") or 512)
     max_iq = is_max_iq_requested(orig_payload, None)
     caller_thinking = bool(orig_ctk.get("enable_thinking", False)) or str(orig_payload.get("reasoning_effort", "none")) not in ("none", "off", "")
+    is_code_draft = ("```" in pass1_content) or ("def " in pass1_content) or ("class " in pass1_content)
     if max_iq or caller_thinking:
         p2_effort = "high" if max_iq else str(orig_payload.get("reasoning_effort") or "medium")
         if p2_effort in ("none", "off", ""):
             p2_effort = "medium"
         body["reasoning_effort"] = p2_effort
         body["chat_template_kwargs"] = {**orig_ctk, "enable_thinking": True, "reasoning_effort": p2_effort}
-        body["max_tokens"] = max(orig_max * 2, 2048)
+        body["max_tokens"] = max(orig_max * 2, 3072 if max_iq else 2048)
+        if max_iq:
+            body["reasoning_budget_tokens"] = 1536
+    elif is_code_draft:
+        body["reasoning_effort"] = "low"
+        body["chat_template_kwargs"] = {**orig_ctk, "enable_thinking": True, "reasoning_effort": "low"}
+        body["reasoning_budget_tokens"] = 384
+        body["max_tokens"] = max(orig_max * 2, 1536)
     else:
         body["max_tokens"] = max(orig_max, 512)
     return body
@@ -319,9 +328,10 @@ def _build_pass1_body(orig_payload: dict[str, Any]) -> dict[str, Any]:
         and estimate_prompt_chars(orig_payload) <= 24000
     ):
         ctk = dict(orig_payload.get("chat_template_kwargs") or {})
-        p1_body["reasoning_effort"] = "high"
-        p1_body["chat_template_kwargs"] = {**ctk, "enable_thinking": True, "reasoning_effort": "high"}
-        p1_body["max_tokens"] = max(int(orig_payload.get("max_tokens") or 1024), 2048)
+        p1_body["reasoning_effort"] = "medium"
+        p1_body["chat_template_kwargs"] = {**ctk, "enable_thinking": True, "reasoning_effort": "medium"}
+        p1_body["max_tokens"] = max(int(orig_payload.get("max_tokens") or 1024), 3072)
+        p1_body["reasoning_budget_tokens"] = 1536
     return p1_body
 
 
