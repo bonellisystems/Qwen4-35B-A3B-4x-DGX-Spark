@@ -98,7 +98,7 @@ class TestRouterInvariants(unittest.TestCase):
         self.assertFalse(p2_loop["chat_template_kwargs"]["enable_thinking"])
         self.assertEqual(p2_loop["max_tokens"], 512)
 
-        # Max-IQ -max forces Pass 1 (medium) + Pass 2 (high) structured thinking with >=3072 cap & 1536 reasoning budget
+        # Max-IQ -max forces Pass 1 (medium, 1536 budget) + Pass 2 (high, 2048 budget / >=4096 cap)
         max_req = {
             "model": "qwen4-35b-a3b-max",
             "messages": base_msg,
@@ -114,14 +114,20 @@ class TestRouterInvariants(unittest.TestCase):
         self.assertEqual(p1_max["reasoning_budget_tokens"], 1536)
         self.assertTrue(p2_max["chat_template_kwargs"]["enable_thinking"])
         self.assertEqual(p2_max["reasoning_effort"], "high")
-        self.assertGreaterEqual(p2_max["max_tokens"], 3072)
-        self.assertEqual(p2_max["reasoning_budget_tokens"], 1536)
+        self.assertGreaterEqual(p2_max["max_tokens"], 4096)
+        self.assertEqual(p2_max["reasoning_budget_tokens"], 2048)
 
-        # Fast -loop enables bounded low-effort thinking (384 tok) on Pass 2 only when Pass 1 contains code
+        # Fast -loop enables bounded medium-effort thinking (768 tok) on Pass 2 for code OR math derivations
         p2_code = R._build_pass2_body(loop_req, "```python\ndef f(): return 1\n```", "")
         self.assertTrue(p2_code["chat_template_kwargs"]["enable_thinking"])
-        self.assertEqual(p2_code["reasoning_effort"], "low")
-        self.assertEqual(p2_code["reasoning_budget_tokens"], 384)
+        self.assertEqual(p2_code["reasoning_effort"], "medium")
+        self.assertEqual(p2_code["reasoning_budget_tokens"], 768)
+
+        math_loop_req = {**loop_req, "max_tokens": 512}
+        p2_math = R._build_pass2_body(math_loop_req, "The expected value is E = 6.", "")
+        self.assertTrue(p2_math["chat_template_kwargs"]["enable_thinking"])
+        self.assertEqual(p2_math["reasoning_effort"], "medium")
+        self.assertEqual(p2_math["reasoning_budget_tokens"], 768)
 
     def test_pass2_truncation_guard_preserves_clean_pass1(self):
         router = R.SparkClusterRouter(["http://s1:8091"])
@@ -151,6 +157,102 @@ class TestRouterInvariants(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(out["choices"][0]["message"]["content"], p1_resp["choices"][0]["message"]["content"])
         self.assertFalse(out["qwen4_loop"]["revised"])
+
+    def test_pass2_tool_call_with_empty_content_is_accepted(self):
+        router = R.SparkClusterRouter(["http://s1:8091"])
+        backend = router.backends[0]
+        p1_resp = {
+            "choices": [{"message": {"content": "Could you clarify the location first?"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 40, "completion_tokens": 12},
+        }
+        tc = [{"id": "call_1", "type": "function", "function": {"name": "book_meeting", "arguments": "{\"title\":\"Sync\"}"}}]
+        p2_tool = {
+            "choices": [{"message": {"content": "", "tool_calls": tc}, "finish_reason": "tool_calls"}],
+            "usage": {"prompt_tokens": 120, "completion_tokens": 25},
+        }
+        with mock.patch.object(
+            R,
+            "_post_json",
+            side_effect=[
+                (200, json.dumps(p1_resp).encode(), {}),
+                (200, json.dumps(p2_tool).encode(), {}),
+            ],
+        ):
+            code, out = R.run_recurrent_loop(
+                router,
+                backend,
+                {"model": "qwen4-35b-a3b-loop", "messages": [{"role": "user", "content": "Book Sync"}]},
+                2,
+            )
+        self.assertEqual(code, 200)
+        self.assertEqual(out["choices"][0]["message"]["tool_calls"], tc)
+        self.assertTrue(out["qwen4_loop"]["revised"])
+
+    def test_static_python_ast_lint_and_repair(self):
+        # Missing OrderedDict import is caught statically (zero exec)
+        bad = "```python\nclass C:\n    def __init__(self):\n        self.d = OrderedDict()\n```"
+        issues = R._lint_python_blocks(bad)
+        self.assertTrue(any("OrderedDict" in s for s in issues), issues)
+
+        # SyntaxError is caught statically
+        syn = "```python\ndef f(x):\n    return x +\n```"
+        self.assertTrue(any("SyntaxError" in s for s in R._lint_python_blocks(syn)))
+
+        # Disjoint constant-dict lookup inside `if c in ...:` is caught statically (guaranteed KeyError)
+        disjoint = (
+            "```python\n"
+            "def f(c):\n"
+            "    if c in ')]}':\n"
+            "        expected = {'(': ')', '[': ']', '{': '}'}\n"
+            "        return expected[c]\n"
+            "```"
+        )
+        self.assertTrue(any("KeyError" in s for s in R._lint_python_blocks(disjoint)))
+
+        # Clean Python with forward refs, comprehensions, walrus, and future annotations has 0 false positives
+        good = (
+            "```python\n"
+            "from __future__ import annotations\n"
+            "from collections import OrderedDict\n"
+            "class Node:\n"
+            "    def __init__(self, v: int, nxt: Node | None = None):\n"
+            "        self.v, self.nxt = v, nxt\n"
+            "def f(xs: list[int]) -> list[int]:\n"
+            "    d = OrderedDict((x, helper(x)) for x in xs if (y := x + 1) > 0)\n"
+            "    return list(d.values())\n"
+            "def helper(z: int) -> int:\n"
+            "    return z * 2\n"
+            "```"
+        )
+        self.assertEqual(R._lint_python_blocks(good), [])
+
+        # Pass 2 missing import triggers one bounded Pass 3 AST repair and succeeds
+        router = R.SparkClusterRouter(["http://s1:8091"])
+        backend = router.backends[0]
+        p1 = {"choices": [{"message": {"content": bad}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 20, "completion_tokens": 30}}
+        p2 = {"choices": [{"message": {"content": bad}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 80, "completion_tokens": 35}}
+        fixed = "```python\nfrom collections import OrderedDict\nclass C:\n    def __init__(self):\n        self.d = OrderedDict()\n```"
+        p3 = {"choices": [{"message": {"content": fixed}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 110, "completion_tokens": 40}}
+        with mock.patch.object(
+            R,
+            "_post_json",
+            side_effect=[
+                (200, json.dumps(p1).encode(), {}),
+                (200, json.dumps(p2).encode(), {}),
+                (200, json.dumps(p3).encode(), {}),
+            ],
+        ):
+            code, out = R.run_recurrent_loop(
+                router,
+                backend,
+                {"model": "qwen4-35b-a3b-max", "messages": [{"role": "user", "content": "Write class C"}]},
+                2,
+            )
+        self.assertEqual(code, 200)
+        self.assertTrue(out["qwen4_loop"]["ast_repaired"])
+        self.assertEqual(out["qwen4_loop"]["passes_executed"], 3)
+        self.assertEqual(out["choices"][0]["message"]["content"], fixed)
+        self.assertEqual(out["usage"]["completion_tokens"], 30 + 35 + 40)
 
 
 class TestDreamingInvariants(unittest.TestCase):

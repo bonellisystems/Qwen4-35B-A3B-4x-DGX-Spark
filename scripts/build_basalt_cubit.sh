@@ -4,11 +4,12 @@
 # and selective cubit v5 SM121a SASS optimization.
 #
 # Complete cubit v5 TU bisect on sm_121a:
-#   - 20 CUDA TUs compiled with cubit v5 strict -T (including q8_mma.cu.o and window_gemm_nvfp4.cu.o)
-#   - 3 CUDA TUs kept on stock ptxas for bit-exact speculative invariance (0.000000 spec0 == dflash2):
+#   - All remaining CUDA TUs compiled with cubit v5 strict -T (including q8_mma.cu.o and window_gemm_nvfp4.cu.o)
+#   - 4 CUDA TUs kept on stock ptxas for bit-exact speculative invariance (0.000000 spec0 == dflash2):
 #       * window_gemm_f8.cu.o  (fails cubit v5)
 #       * moe_tile.cu.o        (KS=512 TMA kernel; stock ptxas guarantees 0.000000 spec0==dflash2)
 #       * dense_sk.cu.o        (bit-exact warp-shuffle reduction; stock ptxas guarantees 0.000000 vs stock)
+#       * fp8_gemm.cu.o        (FP8 TMA GEMM; stock ptxas avoids SM121 TMA SASS reordering on T=2..8 verify)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -63,20 +64,21 @@ if [ -x "$CUBIT_NVCC" ]; then
   CUBIT_OPT_ELIM_PLOP3=0 \
   cmake --build build-cubit --target basalt -j "$JOBS"
 
-  # Keep stock ptxas for the 3 TUs that require it (window_gemm_f8, moe_tile, dense_sk);
-  # keep cubit v5 strict -T for the remaining 20 TUs (including q8_mma & window_gemm_nvfp4).
+  # Keep stock ptxas for the 4 TUs that require it (window_gemm_f8, moe_tile, dense_sk, fp8_gemm);
+  # keep cubit v5 strict -T for all remaining CUDA TUs (including q8_mma & window_gemm_nvfp4).
   for rel in \
     CMakeFiles/window_gemm.dir/src/kernels/cuda/window_gemm_f8.cu.o \
     CMakeFiles/kernels_tile.dir/src/kernels/cuda/moe_tile.cu.o \
-    CMakeFiles/model_qwen4exp_kernels.dir/src/models/qwen4exp/kernels/dense_sk.cu.o
+    CMakeFiles/model_qwen4exp_kernels.dir/src/models/qwen4exp/kernels/dense_sk.cu.o \
+    CMakeFiles/fp8_tma.dir/src/kernels/cuda/fp8_gemm.cu.o
   do
     cp "build/$rel" "build-cubit/$rel"
     touch "build-cubit/$rel"
   done
-  cmake --build build-cubit --target basalt -j "$JOBS"
+  cmake --build build-cubit --target basalt basalt-bench -j "$JOBS"
   cp bin/basalt bin/basalt.spark_dp1_opt
   cp bin/basalt bin/basalt.cubit_v2
-  echo "Built: $BASALT_DIR/bin/basalt.spark_dp1_opt (GB10 DP=1 lossless patch + 20 cubit v5 TUs + 3 stock ptxas TUs)"
+  echo "Built: $BASALT_DIR/bin/basalt.spark_dp1_opt (GB10 DP=1 lossless decode+prefill patch + cubit v5 + 4 stock ptxas TUs)"
 else
   cp bin/basalt.dp1_ptxas bin/basalt.spark_dp1_opt
   cp bin/basalt.dp1_ptxas bin/basalt.cubit_v2

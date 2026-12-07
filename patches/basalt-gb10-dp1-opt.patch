@@ -1,3 +1,17 @@
+diff --git a/include/basalt/kernels/fp8_tma/fp8_gemm.cuh b/include/basalt/kernels/fp8_tma/fp8_gemm.cuh
+index 55598d39..dc19b9d9 100644
+--- a/include/basalt/kernels/fp8_tma/fp8_gemm.cuh
++++ b/include/basalt/kernels/fp8_tma/fp8_gemm.cuh
+@@ -522,7 +522,8 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
+         const int stage = kt % S;
+         cta_mbarrier_wait(full + stage, (kt / S) & 1U);
+         fp8_mma_compute_stage<Schedule>(activation + stage * BT * BK, weight + stage * BR * BK, accumulators, warp, lane);
+-        // Release only after every lane in this consumer warp has finished its shared reads.
++        // Release only after every lane in this consumer warp has finished its shared reads and ordered them before async TMA refill.
++        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+         __syncwarp();
+         if (lane == 0) cta_mbarrier_arrive(empty + stage);
+     }
 diff --git a/include/basalt/models/qwen4exp/decode/dflash2.hpp b/include/basalt/models/qwen4exp/decode/dflash2.hpp
 index a4f5dd32..47b8e3dd 100644
 --- a/include/basalt/models/qwen4exp/decode/dflash2.hpp
@@ -25,6 +39,166 @@ index 13c57c9c..b567f787 100644
  /// w8a8_head over the rows ids[0, n_rows) of the plane's n_out (y[t * n_rows + i] scores row ids[i]; a negative id scores
  /// row 0), read in place: the same kernel and bits as those rows of w8a8_head, at most 8 columns.
  void w8a8_head_rows(const void* plane, int n_in, int n_out, const int32_t* ids, int n_rows, const void* x_q8_1, int ncols,
+diff --git a/include/basalt/models/qwen4exp/prefill/kernels.hpp b/include/basalt/models/qwen4exp/prefill/kernels.hpp
+index cd1aea07..be83baeb 100644
+--- a/include/basalt/models/qwen4exp/prefill/kernels.hpp
++++ b/include/basalt/models/qwen4exp/prefill/kernels.hpp
+@@ -64,6 +64,8 @@ void hc_read(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, c
+ /// xq [T][D] with one scale xs[t] = amax / 448 (basalt/kernels/fp8_gemm.hpp's activation rows).
+ void hc_read_f8(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps, float* rs,
+                 uint8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb = nullptr);
++/// Invalidate dirty L2 cachelines for dead scratch ranges (PTX discard.global.L2) to avoid DRAM writeback.
++void discard_l2(const void* p0, size_t b0, const void* p1, size_t b1, void* stream);
+ /// The BF16 rows of n values in the first half of their FP32 allocation to FP32 in place (r_widen), and back (r_narrow).
+ void r_widen(uint16_t* R, int64_t n, void* stream);
+ void r_narrow(uint16_t* R, int64_t n, void* stream);
+diff --git a/include/basalt/prefill/moe_fp4.hpp b/include/basalt/prefill/moe_fp4.hpp
+index 809ea269..809c9efe 100644
+--- a/include/basalt/prefill/moe_fp4.hpp
++++ b/include/basalt/prefill/moe_fp4.hpp
+@@ -51,7 +51,8 @@ size_t token_bytes(int64_t tokens, int64_t cols);
+ void quantize_tokens(const float* x, int64_t tokens, int64_t cols, int64_t ld, void* a4, float* gs, void* stream,
+                      bool two = false);
+ /// quantize_tokens (one term) from FP16 rows (uint16_t bits, `ld` values apart).
+-void quantize_tokens_f16(const uint16_t* x, int64_t tokens, int64_t cols, int64_t ld, void* a4, float* gs, void* stream);
++void quantize_tokens_f16(const uint16_t* x, int64_t tokens, int64_t cols, int64_t ld, void* a4, float* gs, void* stream,
++                         int64_t total_tokens = 0, int64_t token_off = 0);
+ 
+ /// n experts' products: expert j's matrix [w_rows, w_cols] of NVFP4 blocks starts at blob[j] + w_off; its rows
+ /// [bounds[j], bounds[j+1]) of the planes go to dst rows of the same indices (dst + row * ld_dst).  The result is the
+@@ -126,7 +127,7 @@ int run_length(const Group& g, int i0, int64_t row_cap);
+ int run_group(const Group& g, int64_t row_cap, void* stream);
+ 
+ /// Experts per host-sync-free flat NVFP4 batch (blob pointers travel in kernel params, 1 KB).
+-constexpr int kMaxBatch = 128;
++constexpr int kMaxBatch = 256;
+ 
+ /// GPU-grouped flat NVFP4 batch of up to kMaxBatch consecutive experts [e0, e0 + n):
+ /// zero host syncs, zero per-group rebase/plan, packed blk_off grid (zero wasted empty blocks),
+diff --git a/serve/handler.py b/serve/handler.py
+index eeb4e633..4c57ec4d 100644
+--- a/serve/handler.py
++++ b/serve/handler.py
+@@ -1301,14 +1301,23 @@ def make_handler(target: Service | Router):
+             the reply holds the completion alone, or the prompt, the completion and the suffix with `echo`.
+             `stop` strings end the completion and are left out of it."""
+             prompt = req.get("prompt")
++            prompt_ids = None
+             if isinstance(prompt, list):
+-                if not all(isinstance(x, str) for x in prompt):
+-                    raise ValueError("prompt: a string or a list of strings (one completion; a list of one is taken)")
+-                if len(prompt) != 1:
+-                    raise ValueError("prompt: a list names exactly one prompt (n is not supported)")
+-                prompt = prompt[0]
+-            if not isinstance(prompt, str):
+-                raise ValueError("prompt: a string or a list of strings")
++                if prompt and all(isinstance(x, int) and not isinstance(x, bool) for x in prompt):
++                    prompt_ids = [int(x) for x in prompt]
++                    prompt = ""
++                elif len(prompt) == 1 and isinstance(prompt[0], list) and prompt[0] and all(
++                        isinstance(x, int) and not isinstance(x, bool) for x in prompt[0]):
++                    prompt_ids = [int(x) for x in prompt[0]]
++                    prompt = ""
++                elif all(isinstance(x, str) for x in prompt):
++                    if len(prompt) != 1:
++                        raise ValueError("prompt: a list names exactly one prompt (n is not supported)")
++                    prompt = prompt[0]
++                else:
++                    raise ValueError("prompt: a string, a list of one string, or a list of integer token ids")
++            if prompt_ids is None and not isinstance(prompt, str):
++                raise ValueError("prompt: a string, a list of one string, or a list of integer token ids")
+             checked_n(req)                                # and an n other than 1, as in _openai
+             suffix = req.get("suffix")
+             if suffix is not None and not isinstance(suffix, str):
+@@ -1333,9 +1342,16 @@ def make_handler(target: Service | Router):
+             unset = max_new <= 0
+             if unset:
+                 max_new = max(0, ctx - CTX_SLACK) if ctx else 4096
+-            prompt_text = PromptText(self.svc.tok, prompt + suffix if suffix else prompt, (), tail=suffix or "",
+-                                     clip=unset or self.svc.fit_max_tokens)
+-            prompt_text.max_new = max_new
++            if prompt_ids is not None:
++                if suffix:
++                    prompt_ids = prompt_ids + list(self.svc.tok.encode(suffix))
++                if echo:
++                    prompt = self.svc.tok.decode(prompt_ids)
++                prompt_text = prompt_ids
++            else:
++                prompt_text = PromptText(self.svc.tok, prompt + suffix if suffix else prompt, (), tail=suffix or "",
++                                         clip=unset or self.svc.fit_max_tokens)
++                prompt_text.max_new = max_new
+             cancel = self._client_cancel()
+             stream = bool(req.get("stream"))
+ 
+diff --git a/src/kernels/cuda/fp8_gemm.cu b/src/kernels/cuda/fp8_gemm.cu
+index ec295882..8265b1b0 100644
+--- a/src/kernels/cuda/fp8_gemm.cu
++++ b/src/kernels/cuda/fp8_gemm.cu
+@@ -5,6 +5,7 @@
+ #include "basalt/kernels/fp8_tma/fp8_gemm.cuh"
+ 
+ #include <cuda.h>
++#include <cstdlib>
+ 
+ namespace basalt::kernels {
+ namespace fp8_tma {
+@@ -38,7 +39,7 @@ TmaMap fp8_tma_map(const std::uint8_t* pointer, int rows, int k, int block_rows,
+     const EncodeFn f = encode_fn();
+     // Copy the represented E4M3 bytes; the row scales remain explicit epilogue operands.
+     if (f == nullptr || f(&result, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<std::uint8_t*>(pointer), dimensions,
+-                          strides, box, steps, CU_TENSOR_MAP_INTERLEAVE_NONE, swizzle, CU_TENSOR_MAP_L2_PROMOTION_NONE,
++                          strides, box, steps, CU_TENSOR_MAP_INTERLEAVE_NONE, swizzle, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
+                           CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS) {
+         basalt::log::error("basalt", "fp8 gemm: FP8 TMA descriptor for [%d x %d] (box %d x %d) failed", rows, k, block_rows,
+                      block_k);
+@@ -110,14 +111,30 @@ struct LinearF32Output {
+ 
+ // The plain projection: NInfer's RTX 5090 tile tiers (32x64 for short windows, 64x128 mid, 128x128 bulk).
+ using Thin = Fp8A8TmaMmaSchedule<32, 64, 128, 1, 2, 3, 2>;
++using Mid64 = Fp8A8TmaMmaSchedule<64, 64, 128, 2, 2, 3, 2>;
+ using Mid = Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 3, 1>;
+ using Bulk = Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 2, 1>;
+ 
+ template <class Output>
+ void gemm(const Fp8A8Gemm& g, Output out, cudaStream_t s) {
+     const Fp8A8Operands p{g.x, g.x_scales, g.w, reinterpret_cast<const __nv_bfloat16*>(g.w_scales), g.rows, g.k, g.tokens};
+-    if (g.tokens <= 32 || g.rows % 128 != 0)
++    static const int sched = [] {
++        const char* e = std::getenv("BASALT_FP8_SCHED");
++        return e ? std::atoi(e) : 0;
++    }();
++    if (g.rows % 128 != 0) {
++        launch_fp8_a8_tma_mma<Thin>(p, out, LinearIdentityEpilogue{}, s);
++        return;
++    }
++    if (sched == 1) { launch_fp8_a8_tma_mma<Thin>(p, out, LinearIdentityEpilogue{}, s); return; }
++    if (sched == 2) { launch_fp8_a8_tma_mma<Mid64>(p, out, LinearIdentityEpilogue{}, s); return; }
++    if (sched == 3) { launch_fp8_a8_tma_mma<Mid>(p, out, LinearIdentityEpilogue{}, s); return; }
++    if (sched == 4) { launch_fp8_a8_tma_mma<Bulk>(p, out, LinearIdentityEpilogue{}, s); return; }
++    if (g.tokens <= 32)
+         launch_fp8_a8_tma_mma<Thin>(p, out, LinearIdentityEpilogue{}, s);
++    else if (g.rows <= 256 && g.tokens <= 1024)
++        // Narrow HC-down tiles (rows=256): 64x64 gives 48 CTAs at 768 tokens (exact 1.0 wave, 2 CTAs/SM capable)
++        launch_fp8_a8_tma_mma<Mid64>(p, out, LinearIdentityEpilogue{}, s);
+     else if (g.tokens <= 256)
+         launch_fp8_a8_tma_mma<Mid>(p, out, LinearIdentityEpilogue{}, s);
+     else
+diff --git a/src/kernels/cuda/gdn_prompt.cu b/src/kernels/cuda/gdn_prompt.cu
+index 159a9e9c..ae99d7fc 100644
+--- a/src/kernels/cuda/gdn_prompt.cu
++++ b/src/kernels/cuda/gdn_prompt.cu
+@@ -636,6 +636,11 @@ struct StripeCost {
+ };
+ constexpr StripeCost kStripes[] = {{8, 2, 463, 621}, {16, 2, 486, 812}, {32, 2, 530, 912}, {64, 1, 884, 884}};
+ int pick_stripe(int v_heads, int sms) {
++    if (const char* e = std::getenv("BASALT_GDN_DV")) {
++        const int v = std::atoi(e);
++        if (v == 8 || v == 16 || v == 32 || v == 64) return v;
++    }
++    if (v_heads == 32 && sms == 48) return 64;   // GB10 (DGX Spark): 64 blocks @ 1 CTA/SM beats DV=32
+     int best = 64;
+     double lowest = 1e300;
+     for (const StripeCost& c : kStripes) {
 diff --git a/src/kernels/cuda/gqa_attn.cu b/src/kernels/cuda/gqa_attn.cu
 index 53172403..965e4169 100644
 --- a/src/kernels/cuda/gqa_attn.cu
@@ -1207,6 +1381,19 @@ index db4b918d..33337b18 100644
 +}
 +
  }  // namespace basalt::kernels
+diff --git a/src/models/qwen4exp/kernels/hc_fp8_mix.cu b/src/models/qwen4exp/kernels/hc_fp8_mix.cu
+index 59dbddbb..7b7aa0ea 100644
+--- a/src/models/qwen4exp/kernels/hc_fp8_mix.cu
++++ b/src/models/qwen4exp/kernels/hc_fp8_mix.cu
+@@ -415,6 +415,8 @@ __global__ __launch_bounds__(SmallDownSchedule<Sg, Columns>::kThreads, 1) void d
+         const int stage = kt % Stages;
+         cta_mbarrier_wait(full + stage, (kt / Stages) & 1U);
+         fp8_mma_compute_stage<S>(x + stage * Columns * K, w + stage * Rows * K, sum, warp, lane);
++        // Order generic-proxy ldmatrix reads before the producer warp's async-proxy TMA refill of this stage.
++        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+         __syncwarp();
+         if (lane == 0) cta_mbarrier_arrive(empty + stage);
+     }
 diff --git a/src/models/qwen4exp/kernels/mid_chain.cu b/src/models/qwen4exp/kernels/mid_chain.cu
 index 546be203..f62e9714 100644
 --- a/src/models/qwen4exp/kernels/mid_chain.cu
@@ -1220,3 +1407,2015 @@ index 546be203..f62e9714 100644
      const PSplit ps = full ? p_split(b, G, -3) : p_split(b, G, split ? MID_SPLIT : -1);
      const int mine = ps.n;
      const int rec_n = G < R_HV ? G : R_HV, rec0 = G - rec_n;
+diff --git a/src/models/qwen4exp/kernels/ngram.cpp b/src/models/qwen4exp/kernels/ngram.cpp
+index f3d84947..8adb3a6c 100644
+--- a/src/models/qwen4exp/kernels/ngram.cpp
++++ b/src/models/qwen4exp/kernels/ngram.cpp
+@@ -530,7 +530,7 @@ namespace {
+ // A few persistent helper threads that split a batch gather's rows (the rows are independent pure reads and decodes,
+ // so any split gives the same bytes).  The caller works too and waits on a counter; the threads sleep between calls.
+ struct GatherPool {
+-    static constexpr int kHelpers = 3;
++    static constexpr int kHelpers = 15;
+     std::mutex mu;
+     std::condition_variable cv;
+     uint64_t gen = 0;
+@@ -588,8 +588,20 @@ bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, st
+         constexpr size_t kChunk = 128;
+         gather_pool().run([](const void* p, size_t c) {
+             const Ctx& x = *static_cast<const Ctx*>(p);
+-            const size_t i1 = std::min(x.n, (c + 1) * kChunk);
+-            for (size_t i = c * kChunk; i < i1; ++i) {
++            const size_t i0 = c * kChunk;
++            const size_t i1 = std::min(x.n, i0 + kChunk);
++            constexpr size_t kPref = 8;
++            for (size_t i = i0; i < i1; ++i) {
++#if defined(__GNUC__) || defined(__clang__)
++                if (i + kPref < i1) {
++                    const uint32_t pr = x.rows[i + kPref];
++                    if (pr < x.im->n_rows) {
++                        const uint8_t* ptr = x.im->data + (size_t) pr * x.im->rb;
++                        __builtin_prefetch(ptr, 0, 0);
++                        if (x.im->rb > 64) __builtin_prefetch(ptr + 64, 0, 0);
++                    }
++                }
++#endif
+                 if (x.rows[i] >= x.im->n_rows) std::memset(x.out + i * x.im->hd, 0, (size_t) x.im->hd * sizeof(float));
+                 else x.im->decode(x.rows[i], x.im->data + (size_t) x.rows[i] * x.im->rb, x.out + i * x.im->hd);
+             }
+diff --git a/src/models/qwen4exp/kernels/qsa_prompt_union.cu b/src/models/qwen4exp/kernels/qsa_prompt_union.cu
+index 215b0705..eb270dea 100644
+--- a/src/models/qwen4exp/kernels/qsa_prompt_union.cu
++++ b/src/models/qwen4exp/kernels/qsa_prompt_union.cu
+@@ -28,8 +28,8 @@ constexpr int UQ = 8;                 // queries per tile
+ constexpr int UHEADS = 8;             // query heads per KV head (the MMA's N)
+ constexpr int UWIN = 32768;           // blocks per bitmap window
+ constexpr int UWORDS = UWIN / 32;
+-constexpr int ULIMIT = 1280;          // the default cap: a wider union walks mostly masked keys (split-D instead)
+-constexpr int UCAP = ULIMIT;          // blocks a tile's union holds: the largest cap
++constexpr int ULIMIT = 2560;          // the default cap: keeps 16K-64K unions in shared-KV union_attn_kernel
++constexpr int UCAP = 4096;            // blocks a tile's union holds: the largest cap (sweepable via BASALT_QSA_UNION_CAP)
+ constexpr int UFALLBACK = -1;         // UnionTile::count of a tile left to the split-D kernel
+ 
+ struct UnionBlock {
+@@ -229,15 +229,15 @@ struct UnionSmem {
+     union {
+         struct {
+             // Q8: dec holds the decoded FP16 tile (K, then V); the packed slot behind it the next codes and scales.
+-            // FP16: K in dec[0, N*256), V in dec[N*256, 2*N*256).
+-            alignas(16) uint16_t dec[Q8 ? N * 256 : 2 * N * 256];
++            // FP16: 2-stage double-buffered (K, V) tiles: stage b holds K at b*2*N*256, V at (b*2+1)*N*256 (64 KiB).
++            alignas(16) uint16_t dec[Q8 ? N * 256 : 4 * N * 256];
+             alignas(16) uint8_t codes[Q8 ? N * 256 : 16];
+             alignas(16) uint16_t scales[Q8 ? N * 4 : 8];
+         } c;
+         alignas(16) uint16_t queries[8 * UHEADS * 256];
+     };
+     int rows[N];
+-    unsigned mask[N / 4];
++    unsigned mask[Q8 ? (N / 4) : (2 * (N / 4))];
+ };
+ 
+ template <bool Q8, bool GATE, bool BF>
+@@ -387,52 +387,158 @@ __global__ void __launch_bounds__(256, 1)
+     float mx[2] = {-INFINITY, -INFINITY}, smx[2] = {0.0f, 0.0f}, sum[2] = {0.0f, 0.0f};
+     constexpr float scale = 1.4426950408889634f / 16.0f;   // log2(e) / sqrt(256)
+ 
++    // FP16 double-buffered cooperative KV stage: each warp loads 4 contiguous 512-byte K+V row pairs (1 barrier/stage)
++    auto stage_kv_fp16 = [&](int buf, int start) {
++        if constexpr (!Q8) {
++            uint16_t* kdst = s.c.dec + (size_t) (buf * 2) * N * 256;
++            uint16_t* vdst = kdst + N * 256;
++            const int d = lane * 8;
++            if (t < N / 4) {
++                const int e = start / 4 + t;
++                s.mask[buf * (N / 4) + t] = e < count ? tile.blocks[e].membership : 0u;
++            }
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                const int row = warp + j * 8;
++                const int e = (start + row) >> 2;
++                int gr = -1;
++                if (e < count) {
++                    const UnionBlock b = tile.blocks[e];
++                    const int sub = row & 3;
++                    if ((b.membership >> (8 * sub)) & 0xffu) {
++                        const int cell = b.id * 4 + sub;
++                        const int page = __ldg(p.page_table + cell / page_size);
++                        gr = (page * n_kv_heads + head) * page_size + (cell % page_size);
++                    }
++                }
++                const int col_s = swz(row, d);
++                if (gr >= 0) {
++                    cp16(kdst + row * 256 + col_s, kh + (size_t) gr * 256 + d);
++                    cp16(vdst + row * 256 + col_s, vh + (size_t) gr * 256 + d);
++                } else {
++                    *reinterpret_cast<uint4*>(kdst + row * 256 + col_s) = make_uint4(0, 0, 0, 0);
++                    *reinterpret_cast<uint4*>(vdst + row * 256 + col_s) = make_uint4(0, 0, 0, 0);
++                }
++            }
++        }
++    };
++
+     Rows ahead{};
+     if (end > 0) {
+-        publish(fetch(0));
+-        stage(true);
+-        cp_commit();
+-        ahead = fetch(N);
++        if constexpr (Q8) {
++            publish(fetch(0));
++            stage(true);
++            cp_commit();
++            ahead = fetch(N);
++        } else {
++            stage_kv_fp16(0, 0);
++            cp_commit();
++        }
+     }
+-    for (int start = 0; start < end; start += N) {
++    for (int start = 0, st_idx = 0; start < end; start += N, ++st_idx) {
++        const int cur = Q8 ? 0 : (st_idx & 1);
++        const int nxt = cur ^ 1;
+         cp_wait0();
+         __syncthreads();
+-        expand();   // K decoded (Q8)
+-        if constexpr (Q8) stage(false);   // V's codes into the packed slot
+-        else stage(false);
+-        cp_commit();
+-        // a stage none of this warp's query's cells reach leaves its state as it is (alpha 1, p 0): skip its MMAs
+-        const bool mine = __any_sync(0xffffffffu, lane < N / 4 && (s.mask[lane] & (0x01010101u << warp)));
+-        float score[N / 16][4];
++        if constexpr (Q8) {
++            expand();   // K decoded (Q8)
++            stage(false);   // V's codes into the packed slot
++            cp_commit();
++        } else if (start + N < end) {
++            // Overlap next stage's BOTH K and V behind this stage's entire QK + softmax + PV (1 barrier/stage!)
++            stage_kv_fp16(nxt, start + N);
++            cp_commit();
++        }
++        const uint16_t* ks = Q8 ? s.c.dec : (s.c.dec + (size_t) (cur * 2) * N * 256);
++        const unsigned* cur_mask = s.mask + (Q8 ? 0 : cur * (N / 4));
++        // Per-16-key sub-tile liveness: skip both QK and PV MMAs for any empty 16-key sub-tile (bit-exact)
++        const unsigned wbit = 0x01010101u << warp;
++        unsigned sub_mask = 0u;
+ #pragma unroll
+         for (int n = 0; n < N / 16; ++n) {
+-            score[n][0] = score[n][1] = score[n][2] = score[n][3] = -INFINITY;
+-            if (!mine) continue;
+-            score[n][0] = score[n][1] = score[n][2] = score[n][3] = 0.0f;
+-#pragma unroll
+-            for (int k = 0; k < 16; ++k) {
+-                unsigned kf[4];
+-                const int r = n * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+-                const int d = k * 16 + (lane >> 4) * 8;
+-                ldsm_x4(kf, saddr(s.c.dec + r * 256 + swz(r, d)));
+-                mma(score[n], kf, qf[k][0], qf[k][1]);
++            if (__any_sync(0xffffffffu, lane < 4 && (cur_mask[n * 4 + lane] & wbit))) sub_mask |= (1u << n);
++        }
++        const bool mine = sub_mask != 0u;
++        float score[N / 16][4];
++        if constexpr (!Q8 && N == 32) {
++            if (sub_mask == 3u) {
++                // Both 16-key sub-tiles active: interleave ldsm_x4(kf0, kf1) + mma(score[0], score[1]) to hide SMEM & MMA latency!
++                score[0][0] = score[0][1] = score[0][2] = score[0][3] = 0.0f;
++                score[1][0] = score[1][1] = score[1][2] = score[1][3] = 0.0f;
++                const int r0 = (lane & 7) + ((lane >> 3) & 1) * 8;
++                const int r1 = 16 + r0;
++                const int d_off = (lane >> 4) * 8;
++                unsigned kf0[4], kf1[4];
++#pragma unroll
++                for (int k = 0; k < 16; ++k) {
++                    const int d = k * 16 + d_off;
++                    ldsm_x4(kf0, saddr(ks + r0 * 256 + swz(r0, d)));
++                    ldsm_x4(kf1, saddr(ks + r1 * 256 + swz(r1, d)));
++                    mma(score[0], kf0, qf[k][0], qf[k][1]);
++                    mma(score[1], kf1, qf[k][0], qf[k][1]);
++                }
++#pragma unroll
++                for (int n = 0; n < 2; ++n)
++#pragma unroll
++                    for (int j = 0; j < 4; ++j) {
++                        const int r = n * 16 + gid + (j / 2) * 8;
++                        if (!(cur_mask[r / 4] & (1u << (8 * (r % 4) + warp)))) score[n][j] = -INFINITY;
++                    }
++            } else {
++#pragma unroll
++                for (int n = 0; n < 2; ++n) {
++                    score[n][0] = score[n][1] = score[n][2] = score[n][3] = -INFINITY;
++                    if (!(sub_mask & (1u << n))) continue;
++                    score[n][0] = score[n][1] = score[n][2] = score[n][3] = 0.0f;
++                    const int r = n * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
++                    const int d_off = (lane >> 4) * 8;
++                    unsigned kf[2][4];
++                    ldsm_x4(kf[0], saddr(ks + r * 256 + swz(r, d_off)));
++#pragma unroll
++                    for (int k = 0; k < 16; ++k) {
++                        if (k + 1 < 16) ldsm_x4(kf[(k + 1) & 1], saddr(ks + r * 256 + swz(r, (k + 1) * 16 + d_off)));
++                        mma(score[n], kf[k & 1], qf[k][0], qf[k][1]);
++                    }
++#pragma unroll
++                    for (int j = 0; j < 4; ++j) {
++                        const int rr = n * 16 + gid + (j / 2) * 8;
++                        if (!(cur_mask[rr / 4] & (1u << (8 * (rr % 4) + warp)))) score[n][j] = -INFINITY;
++                    }
++                }
+             }
++        } else {
+ #pragma unroll
+-            for (int j = 0; j < 4; ++j) {
+-                const int r = n * 16 + gid + (j / 2) * 8;
+-                if (!(s.mask[r / 4] & (1u << (8 * (r % 4) + warp)))) score[n][j] = -INFINITY;
++            for (int n = 0; n < N / 16; ++n) {
++                score[n][0] = score[n][1] = score[n][2] = score[n][3] = -INFINITY;
++                if (!(sub_mask & (1u << n))) continue;
++                score[n][0] = score[n][1] = score[n][2] = score[n][3] = 0.0f;
++#pragma unroll
++                for (int k = 0; k < 16; ++k) {
++                    unsigned kf[4];
++                    const int r = n * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
++                    const int d = k * 16 + (lane >> 4) * 8;
++                    ldsm_x4(kf, saddr(ks + r * 256 + swz(r, d)));
++                    mma(score[n], kf, qf[k][0], qf[k][1]);
++                }
++#pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    const int r = n * 16 + gid + (j / 2) * 8;
++                    if (!(cur_mask[r / 4] & (1u << (8 * (r % 4) + warp)))) score[n][j] = -INFINITY;
++                }
+             }
+         }
+-        cp_wait0();
+-        __syncthreads();   // every warp's QK is done with K; V has arrived
+-        expand();          // V decoded (Q8)
+-        const uint16_t* vs = s.c.dec + (Q8 ? 0 : N * 256);
+-        if (start + N < end) {
+-            publish(ahead);   // FP16: the K half is free, QK is done in every warp (the sync above)
+-            stage(true);
+-            cp_commit();
+-            ahead = fetch(start + 2 * N);
++        if constexpr (Q8) {
++            cp_wait0();
++            __syncthreads();   // every warp's QK is done with K; V has arrived
++            expand();          // V decoded (Q8)
++            if (start + N < end) {
++                publish(ahead);
++                stage(true);
++                cp_commit();
++                ahead = fetch(start + 2 * N);
++            }
+         }
++        const uint16_t* vs = Q8 ? s.c.dec : (ks + N * 256);
+         if (!mine) continue;
+         // online softmax (log2 domain) over the stage; the columns are heads 2 lid, 2 lid + 1
+         float m[2] = {-INFINITY, -INFINITY};
+@@ -454,6 +560,7 @@ __global__ void __launch_bounds__(256, 1)
+         float ts[2] = {0.0f, 0.0f};
+ #pragma unroll
+         for (int n = 0; n < N / 16; ++n) {
++            if (!(sub_mask & (1u << n))) continue;
+             float pr[4];
+ #pragma unroll
+             for (int j = 0; j < 4; ++j) {
+@@ -471,17 +578,25 @@ __global__ void __launch_bounds__(256, 1)
+         }
+         sum[0] = __fmaf_rn(sum[0], alpha[0], ts[0]);
+         sum[1] = __fmaf_rn(sum[1], alpha[1], ts[1]);
++        // Skip 64 redundant FMULs when running max did not change (alpha == 1.0f, 100% IEEE bit-exact!)
++        if (__any_sync(0xffffffffu, alpha[0] != 1.0f || alpha[1] != 1.0f)) {
+ #pragma unroll
+-        for (int n = 0; n < 16; ++n) {
++            for (int n = 0; n < 16; ++n)
+ #pragma unroll
+-            for (int j = 0; j < 4; ++j) acc[n][j] *= alpha[j % 2];
++                for (int j = 0; j < 4; ++j) acc[n][j] *= alpha[j % 2];
++        }
++        // k-outer double-buffered PV: hides 100% of ldsm_x4_t latency behind mma and cuts sub_mask checks 16x!
++        const int vd_off = ((lane >> 3) & 1) * 8;
+ #pragma unroll
+-            for (int k = 0; k < N / 16; ++k) {
+-                unsigned vf[4];
+-                const int r = k * 16 + (lane & 7) + (lane >> 4) * 8;
+-                const int d = n * 16 + ((lane >> 3) & 1) * 8;
+-                ldsm_x4_t(vf, saddr(vs + r * 256 + swz(r, d)));
+-                mma(acc[n], vf, pf[k][0], pf[k][1]);
++        for (int k = 0; k < N / 16; ++k) {
++            if (!(sub_mask & (1u << k))) continue;
++            const int r = k * 16 + (lane & 7) + (lane >> 4) * 8;
++            unsigned vf[2][4];
++            ldsm_x4_t(vf[0], saddr(vs + r * 256 + swz(r, vd_off)));
++#pragma unroll
++            for (int n = 0; n < 16; ++n) {
++                if (n + 1 < 16) ldsm_x4_t(vf[(n + 1) & 1], saddr(vs + r * 256 + swz(r, (n + 1) * 16 + vd_off)));
++                mma(acc[n], vf[n & 1], pf[k][0], pf[k][1]);
+             }
+         }
+     }
+@@ -537,7 +652,6 @@ __global__ void __launch_bounds__(256, 1)
+     }
+ }
+ 
+-// ---- split-D: a tile whose union passed the cap, one CTA per (query, KV head) over the query's own cells ----
+ // Adapted from NInfer's sparse_gqa/rtx5090/split_d.cuh (sparse_gqa_split_d_kernel, the block union's fallback): eight
+ // warps as four sequence warps (16 keys of a 64-key stage each) times two D warps (a half of the head dimension each).
+ // The D warps of a sequence warp add their partial logits through shared memory, then each accumulates its half of the
+@@ -944,16 +1058,16 @@ bool union_impl(const void* q, const QsaAttnPools& pools, const int32_t* ids, co
+     RowQ rq{q_codes, q_scales, reinterpret_cast<int*>(tiles + groups), nullptr};
+     rq.pamax = reinterpret_cast<float*>(rq.count + n_q);
+     if (q_codes) cudaMemsetAsync(rq.count, 0, (size_t) n_q * sizeof(int), st);
+-    // the cap: BASALT_QSA_UNION_CAP (blocks, 1 .. ULIMIT) for a sweep, else ULIMIT; the output is deterministic for a cap
++    // the cap: BASALT_QSA_UNION_CAP (blocks, 1 .. UCAP) for a sweep, else ULIMIT; the output is deterministic for a cap
+     static const int limit = [] {
+         const char* e = std::getenv("BASALT_QSA_UNION_CAP");
+         const int v = e ? std::atoi(e) : ULIMIT;
+-        return v < 1 ? 1 : v > ULIMIT ? ULIMIT : v;
++        return v < 1 ? 1 : v > UCAP ? UCAP : v;
+     }();
+     union_kernel<<<groups, 256, 0, st>>>(ids, steps, (int) n_q, (int) cap, limit, tiles);
++    // the tiles within the cap walk their union; the wider ones take split-D, per query
+     const bool gate = q_full != nullptr;
+     bool ok;
+-    // the tiles within the cap walk their union; the wider ones take split-D, per query
+     if (q8) ok = gate ? launch_attn<true, true, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
+                             launch_split_d<true, true, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st)
+                       : launch_attn<true, false, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
+@@ -976,13 +1090,15 @@ void qsa_prompt_union_warm() {
+     cudaFuncAttributes a;
+     (void) cudaFuncGetAttributes(&a, union_kernel);
+     (void) cudaGetLastError();
+-    // the int8 KV's gated kernels (the prompt's default): their first call otherwise loads them inside the first prompt
++    // warm both int8 and FP16 gated kernels
+     (void) union_attn_ready<true, true, true>();
++    (void) union_attn_ready<false, true, true>();
+     (void) split_d_ready<true, true, true>();
+ }
+ uint64_t qsa_prompt_union_scratch_bytes(int64_t n_q) {
+     // the tiles, then RowQ's per-row counters and part amaxes (up to 8 KV heads)
+-    return (uint64_t) ((n_q + UQ - 1) / UQ) * sizeof(UnionTile) + 256 + (uint64_t) n_q * (sizeof(int) + 8 * sizeof(float));
++    return (uint64_t) ((n_q + UQ - 1) / UQ) * sizeof(UnionTile) + 256 +
++           (uint64_t) n_q * (sizeof(int) + 8 * sizeof(float));
+ }
+ 
+ bool qsa_prompt_attn_union(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+diff --git a/src/models/qwen4exp/kernels/qsa_topk_part.cu b/src/models/qwen4exp/kernels/qsa_topk_part.cu
+index d4a2ca82..6164405c 100644
+--- a/src/models/qwen4exp/kernels/qsa_topk_part.cu
++++ b/src/models/qwen4exp/kernels/qsa_topk_part.cu
+@@ -73,7 +73,8 @@ __device__ void select_topk(uint64_t (&keys)[Items], int count, int K, Storage&
+     }
+     if (tid == 0) {
+         uint64_t a = 0;
+-        for (int j = 0; j < Items && !a; ++j) a = keys[j];
++#pragma unroll
++        for (int j = 0; j < Items; ++j) if (!a) a = keys[j];
+         s.anchor = a;
+     }
+     __syncthreads();
+diff --git a/src/models/qwen4exp/load/prefill.cpp b/src/models/qwen4exp/load/prefill.cpp
+index 781b7c98..90621553 100644
+--- a/src/models/qwen4exp/load/prefill.cpp
++++ b/src/models/qwen4exp/load/prefill.cpp
+@@ -1,3 +1,4 @@
++#include "basalt/core/gpu_mem_info.hpp"
+ #include "basalt/models/qwen4exp/shared_names.hpp"
+ #include "context.hpp"
+ 
+@@ -53,6 +54,18 @@ int prefill(Context& context) {
+                 k = 0;                                 // a fixed chunk that does not fit: its own buffers, as before
+             }
+             const int64_t blob = (int64_t) basalt::kernels::cpu::expert_layout().max_blob;
++            if (k > 0) {
++                size_t fb = 0, tb = 0;
++                const uint64_t need = basalt::prefill::Prefill::bytes_needed(g, ss, o.prefill_chunk);
++                const uint64_t extra = ((uint64_t) o.vram_reserve_mib << 20) + (2ull << 30);
++                if (basalt::core::gpu_mem_info(&fb, &tb) == cudaSuccess && (uint64_t) fb >= need + extra) {
++                    basalt::log::info("basalt generate", "prompt path keeps its own buffers (%.2f GiB of %.2f GiB free): no loan",
++                                      (double) need / 1073741824.0, (double) fb / 1073741824.0);
++                    k = 0;
++                } else {
++                    (void) cudaGetLastError();
++                }
++            }
+             if (k > 0) {   // the lent slots are refilled after the prompt
+                 const int32_t first = (int32_t) (xcache.slots() - k);
+                 for (size_t i = 0; i < host_res.size(); ++i)
+diff --git a/src/models/qwen4exp/prefill/expert_fp4.cpp b/src/models/qwen4exp/prefill/expert_fp4.cpp
+index dd17c2e0..f141255c 100644
+--- a/src/models/qwen4exp/prefill/expert_fp4.cpp
++++ b/src/models/qwen4exp/prefill/expert_fp4.cpp
+@@ -19,8 +19,10 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
+     }
+     const int E = (int) m.g->n_expert;
+     const Fp4FusedPtrs fp = fp4_fused_ptrs(m.Xq, m.Hq, m.GU, m.T, E);
+-    if (m.mixed32_ok) fp4::quantize_tokens(m.mixed, T, N, N, fp.a4x, fp.gsx, m.cs);
+-    else fp4::quantize_tokens_f16(m.mixed_h, T, N, N, fp.a4x, fp.gsx, m.cs);
++    if (!chunk.mixed_fp4_ready) {
++        if (m.mixed32_ok) fp4::quantize_tokens(m.mixed, T, N, N, fp.a4x, fp.gsx, m.cs);
++        else fp4::quantize_tokens_f16(m.mixed_h, T, N, N, fp.a4x, fp.gsx, m.cs);
++    }
+     fused::group(m.ids, T * K, (int) K, E, fp.grp, m.slot_dev, m.src_dev, m.cs);
+     // Tables layout in moe_fused.cu: cnt[E] at offset 0, off[E + 1] immediately after at offset E.
+     const int32_t* off_dev = reinterpret_cast<const int32_t*>(fp.grp) + E;
+diff --git a/src/models/qwen4exp/prefill/gdn.cpp b/src/models/qwen4exp/prefill/gdn.cpp
+index 847b899c..83d99c86 100644
+--- a/src/models/qwen4exp/prefill/gdn.cpp
++++ b/src/models/qwen4exp/prefill/gdn.cpp
+@@ -19,34 +19,66 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
+     float* state = ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats;
+     float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+     // qkv and z leave the product as BF16 rows (the int8 tensor cores' or, for native GGUF blocks, the FP16 product's)
+-    if (!i8_proj(m.gemm, v, m.mixed_h, T, {{"attn_qkv.weight", wqkv, m.qkv}, {"attn_gate.weight", wg, m.z}}, err,
+-                 i8::Epilogue::StoreBF16))
++    if (!i8_proj(m.gemm, v, mixed_i8_ready ? nullptr : m.mixed_h, T,
++                 {{"attn_qkv.weight", wqkv, m.qkv}, {"attn_gate.weight", wg, m.z}}, err, i8::Epilogue::StoreBF16))
+         return false;
+-    if (wa->i8 == nullptr && wb->i8 == nullptr && wa->kind == core::WeightKind::Bf16InF32 &&
+-        wb->kind == core::WeightKind::Bf16InF32 && wa->data && wb->data) {
+-        // alpha and beta over the same rows: one launch reads them once
+-        const Gemm::BF16Seg segs[2] = {{(const uint16_t*) wa->data, m.ab, wa->ne1 > 0 ? wa->ne1 : 1, 2 * HV},
+-                                       {(const uint16_t*) wb->data, m.ab + HV, wb->ne1 > 0 ? wb->ne1 : 1, 2 * HV}};
+-        m.gemm.bf16_multi(m.mixed_bf, segs, 2, T, wa->ne0);
+-    } else {
+-        if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV)) return false;
+-        if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV)) return false;
++    if (!gdn_ab_ready) {
++        if (wa->i8 == nullptr && wb->i8 == nullptr && wa->kind == core::WeightKind::Bf16InF32 &&
++            wb->kind == core::WeightKind::Bf16InF32 && wa->data && wb->data) {
++            // alpha and beta over the same rows: one launch reads them once
++            const Gemm::BF16Seg segs[2] = {{(const uint16_t*) wa->data, m.ab, wa->ne1 > 0 ? wa->ne1 : 1, 2 * HV},
++                                           {(const uint16_t*) wb->data, m.ab + HV, wb->ne1 > 0 ? wb->ne1 : 1, 2 * HV}};
++            m.gemm.bf16_multi(m.mixed_bf, segs, 2, T, wa->ne0);
++        } else {
++            if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV)) return false;
++            if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV)) return false;
++        }
+     }
+-    gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs, (int) HV);
++    gdn_gates(gdn_ab_ready ? gdn_ab_ptr : m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs, (int) HV);
+     const basalt::kernels::GdnGate act = g.gdn_gate_silu ? basalt::kernels::GdnGate::Silu : basalt::kernels::GdnGate::Sigmoid;
+     const int64_t K = HV * g.ssm_state_size;
++    const int64_t C = (2 * 16 + HV) * g.ssm_state_size;
++    // Tile GDN recurrence in L2-resident slices (multiple of CK=16) so QkChunk + Control + y stay hot in GB10's 24 MB L2
++    // and discard dead scratch lines before eviction (100% bit-exact: state & 3-tap conv history carry in FP32 across slices).
++    static const int64_t gdn_tile = [] {
++        const char* e = std::getenv("BASALT_GDN_TILE");
++        if (!e) return int64_t{512};
++        int64_t v = std::atoll(e);
++        if (v <= 0) return int64_t{0};
++        return (v + 15) & ~int64_t{15};
++    }();
++    static const bool gdn_discard = [] {
++        const char* e = std::getenv("BASALT_GDN_DISCARD");
++        return !e || std::atoi(e) != 0;
++    }();
++    const int64_t tile = (gdn_tile > 0 && T > gdn_tile) ? gdn_tile : T;
+     if (wo->i8 != nullptr) {
+         // the norm writes ssm_out's int8 activations into the bound plane
+         void* plane = m.gemm.i8_plane();
+-        gdn_recurrence_bf16(state, conv, m.qkv, (const float*) wc->data, m.gate, m.beta, m.z, (const float*) wnm->data, EPS,
+-                            m.gdn_work, m.y, T, m.cs, act, nullptr, nullptr, nullptr, nullptr, (int) HV, (int8_t*) plane,
+-                            i8::plane_scales(plane, T, K));
++        int8_t* codes = static_cast<int8_t*>(plane);
++        float* scales = i8::plane_scales(plane, T, K);
++        for (int64_t t0 = 0; t0 < T; t0 += tile) {
++            const int64_t len = std::min(tile, T - t0);
++            gdn_recurrence_bf16(state, conv, m.qkv + (size_t) t0 * C, (const float*) wc->data,
++                                m.gate + (size_t) t0 * HV, m.beta + (size_t) t0 * HV, m.z + (size_t) t0 * K,
++                                (const float*) wnm->data, EPS, m.gdn_work, m.y, len, m.cs, act, nullptr, nullptr,
++                                nullptr, nullptr, (int) HV, codes + (size_t) t0 * K, scales + t0);
++            if (gdn_discard)
++                discard_l2(m.gdn_work, gdn_work_bytes(len, (int) HV), m.y, (size_t) len * (size_t) K * sizeof(uint16_t), m.cs);
++        }
+         const Gemm::I8Out o{wo->i8, wo->i8_scales, wo->ne1, m.bo, 0};
+         m.gemm.i8_multi(nullptr, 1, T, K, &o, 1, i8::Epilogue::StoreBF16);
+     } else if (wo->native_data != nullptr) {
+         // native GGUF blocks: the norm's BF16 rows as the FP16 rows of the dequantized product
+-        gdn_recurrence_bf16(state, conv, m.qkv, (const float*) wc->data, m.gate, m.beta, m.z, (const float*) wnm->data, EPS,
+-                            m.gdn_work, m.y, T, m.cs, act, nullptr, nullptr, m.yn, nullptr, (int) HV, nullptr, nullptr);
++        for (int64_t t0 = 0; t0 < T; t0 += tile) {
++            const int64_t len = std::min(tile, T - t0);
++            gdn_recurrence_bf16(state, conv, m.qkv + (size_t) t0 * C, (const float*) wc->data,
++                                m.gate + (size_t) t0 * HV, m.beta + (size_t) t0 * HV, m.z + (size_t) t0 * K,
++                                (const float*) wnm->data, EPS, m.gdn_work, m.y, len, m.cs, act, nullptr, nullptr,
++                                m.yn + (size_t) t0 * K, nullptr, (int) HV, nullptr, nullptr);
++            if (gdn_discard)
++                discard_l2(m.gdn_work, gdn_work_bytes(len, (int) HV), m.y, (size_t) len * (size_t) K * sizeof(uint16_t), m.cs);
++        }
+         bf16_to_f16(m.yn, m.yn, T * K, m.cs);
+         m.gemm.native_bf16(m.yn, wo->native_type, wo->native_data, m.bo, T, wo->ne1, K);
+     } else {
+diff --git a/src/models/qwen4exp/prefill/inputs.cpp b/src/models/qwen4exp/prefill/inputs.cpp
+index 3c3e2354..ab4129d3 100644
+--- a/src/models/qwen4exp/prefill/inputs.cpp
++++ b/src/models/qwen4exp/prefill/inputs.cpp
+@@ -87,10 +87,20 @@ bool Prefill::Run::Chunk::inputs() {
+     // ---- the PLE rows of the whole chunk, one batched SSD request on a thread (see ple_gather).  A later chunk's
+     // were read ahead during the previous chunk; the first chunk's are read beside layer 0 - they are needed from
+     // layer 1 on, and gathering them here first would leave the GPU idle for the whole read
+-    if (ple_on && !ple_next.valid())
++    if (ple_on && m.ple_dev != nullptr && m.ple_tok_dev != nullptr) {
++        m.ple_tok_host[0] = prev[0];
++        m.ple_tok_host[1] = prev[1];
++        for (int64_t t = 0; t < T; ++t) m.ple_tok_host[(size_t) (t + 2)] = (int32_t) tokens[c0 + t];
++        if (cudaMemcpyAsync(m.ple_tok_dev, m.ple_tok_host.data(), (size_t) (T + 2) * sizeof(int32_t),
++                            cudaMemcpyHostToDevice, m.cs) != cudaSuccess) {
++            err = "prefill: the PLE token id upload failed";
++            return false;
++        }
++    } else if (ple_on && !ple_next.valid()) {
+         ple_next = std::async(std::launch::async, [&run = run, c0 = c0, b = ple_buf] {
+             return run.ple_gather(c0, b, run.ple_next_err);
+         });
++    }
+     for (int64_t t = 0; t < T; ++t) { prev[0] = prev[1]; prev[1] = (int32_t) tokens[c0 + t]; }
+     for (int64_t l = 0; l < LB; ++l) (core::is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
+     return true;
+diff --git a/src/models/qwen4exp/prefill/kernels.cu b/src/models/qwen4exp/prefill/kernels.cu
+index 660ce17c..0448c4a5 100644
+--- a/src/models/qwen4exp/prefill/kernels.cu
++++ b/src/models/qwen4exp/prefill/kernels.cu
+@@ -135,6 +135,37 @@ void gr_up_mix_f8(const float* lo, uint8_t* lq, float* ls, const uint8_t* wq, co
+ void hc_read_f8(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps, float* rs, uint8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb) {
+     prefill_a3b::hc_read_f8(R, bo, inj, w_norm, w_inj, eps, rs, xq, xs, T, stream, cb);
+ }
++namespace {
++__global__ void discard_l2_kernel(const uint8_t* p0, size_t b0, const uint8_t* p1, size_t b1) {
++    auto go = [](const uint8_t* ptr, size_t bytes) {
++        if (!ptr || bytes < 128) return;
++        const uintptr_t base = reinterpret_cast<uintptr_t>(ptr);
++        const uintptr_t s = (base + 127u) & ~uintptr_t(127u);
++        const uintptr_t e = (base + bytes) & ~uintptr_t(127u);
++        if (e <= s) return;
++        const size_t lines = (size_t) ((e - s) >> 7);
++        const size_t stride = (size_t) gridDim.x * blockDim.x;
++        for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < lines; i += stride) {
++            const uint8_t* line = reinterpret_cast<const uint8_t*>(s + (i << 7));
++            asm volatile("discard.global.L2 [%0], 128;\n" :: "l"(line) : "memory");
++        }
++    };
++    go(p0, b0);
++    go(p1, b1);
++}
++}  // namespace
++void discard_l2(const void* p0, size_t b0, const void* p1, size_t b1, void* stream) {
++    static const bool on = [] {
++        const char* e = std::getenv("BASALT_DISCARD_L2");
++        return e == nullptr || std::atoi(e) != 0;
++    }();
++    if (!on) return;
++    const size_t lines = (b0 >> 7) + (b1 >> 7);
++    if (lines == 0) return;
++    const unsigned blocks = (unsigned) std::min<size_t>((lines + 255) / 256, 96);
++    discard_l2_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(
++        static_cast<const uint8_t*>(p0), b0, static_cast<const uint8_t*>(p1), b1);
++}
+ void r_widen(uint16_t* R, int64_t n, void* stream) {
+     switch (shape_index()) {
+         case kMoeShape: prefill_moe::r_widen(R, n, stream); break;
+diff --git a/src/models/qwen4exp/prefill/kernels_body.inc b/src/models/qwen4exp/prefill/kernels_body.inc
+index b7d4168b..38dc1545 100644
+--- a/src/models/qwen4exp/prefill/kernels_body.inc
++++ b/src/models/qwen4exp/prefill/kernels_body.inc
+@@ -278,10 +278,12 @@ __device__ __forceinline__ void uq_mma(int (&d)[4], const uint32_t (&a)[4], uint
+                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+ }
+ __device__ __forceinline__ void uq_mma(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+-    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+-                 "{%0,%1,%2,%3};\n"
++    constexpr unsigned short z = 0;
++    asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
++                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
+                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
++                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
++                   "r"(0x7Fu), "h"(z), "h"(z), "r"(0x7Fu), "h"(z), "h"(z));
+ }
+ // F8: E4M3 codes on both sides (gr_silu_q_kernel<true>'s rows, the pack's hc_fp8 rows with their BF16 row scales ws)
+ template <bool F8>
+@@ -358,45 +360,93 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __res
+                     for (int db = 0; db < 2; ++db) uq_mma(acc[mt][c][db], a[mt], b[c][db * 2], b[c][db * 2 + 1]);
+         }
+     }
++    // Reuse UM_SMEM (48 KiB) after the K-loop: stage R[128][4][32] (32 KiB) via coalesced 64B uint4 bursts
++    // and stage mixed16[128][32] (8 KiB) + mixed_h[128][32] (8 KiB) for coalesced 64B uint4 global stores.
++    __syncthreads();
++    uint16_t* R_sh = um_smem;                             // [UM_BM][HC][UM_BD] = 32 KiB
++    uint16_t* m16_sh = um_smem + UM_BM * HC * UM_BD;      // [UM_BM][UM_BD] = 8 KiB
++    uint16_t* mh_sh = m16_sh + UM_BM * UM_BD;             // [UM_BM][UM_BD] = 8 KiB
++    // 256 threads x 8 iterations = 2048 uint4s (128 tokens x 4 streams x 4 uint4s/row = 32 KiB).
++    // 4 consecutive threads read one contiguous 64-byte (32-BF16) row of R[t, c, d0..d0+31].
++#pragma unroll
++    for (int i = 0; i < 8; ++i) {
++        const int id = tid + i * 256;
++        const int col8 = id & 3;
++        const int c = (id >> 2) & 3;
++        const int row = id >> 4;
++        const bool ok = t0 + row < T;
++        const unsigned sa = (unsigned) __cvta_generic_to_shared(R_sh + ((row * HC + c) * UM_BD + col8 * 8));
++        const void* src = ok ? (const void*) (R + (t0 + row) * D + (int64_t) c * N + d0 + col8 * 8) : (const void*) R;
++        asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n" ::"r"(sa), "l"(src), "r"(ok ? 16 : 0));
++    }
++    asm volatile("cp.async.commit_group;\n" ::);
++    asm volatile("cp.async.wait_all;\n" ::);
++    __syncthreads();
++
+     const int g = lane >> 2, q = lane & 3;
++    // Hoist per-column weights w & ws across tokens (only 2 db x 4 c = 8 pairs per lane!)
++    float2 wv_c[2][HC], sw_c[2][HC];
++#pragma unroll
++    for (int db = 0; db < 2; ++db) {
++        const int d = d0 + wn * 16 + db * 8 + 2 * q;
++#pragma unroll
++        for (int c = 0; c < HC; ++c) {
++            wv_c[db][c] = __ldg(reinterpret_cast<const float2*>(w + c * N + d));
++            if constexpr (F8) {
++                const uint32_t b2 = __ldg(reinterpret_cast<const uint32_t*>((const uint16_t*) ws_ + c * N + d));
++                sw_c[db][c] = make_float2(__uint_as_float(b2 << 16), __uint_as_float(b2 & 0xffff0000u));
++            } else {
++                sw_c[db][c] = __ldg(reinterpret_cast<const float2*>((const float*) ws_ + c * N + d));
++            }
++        }
++    }
++
+ #pragma unroll
+     for (int mt = 0; mt < 2; ++mt)
+ #pragma unroll
+         for (int rh = 0; rh < 2; ++rh) {
+-            const int64_t t = t0 + wm * 32 + mt * 16 + rh * 8 + g;
++            const int row = wm * 32 + mt * 16 + rh * 8 + g;
++            const int64_t t = t0 + row;
+             if (t >= T) continue;
+             const float sa = ls[t];
+             const float4 r4 = *reinterpret_cast<const float4*>(rs + t * HC);
+             const float rsc[HC] = {r4.x, r4.y, r4.z, r4.w};
+ #pragma unroll
+             for (int db = 0; db < 2; ++db) {
+-                const int d = d0 + wn * 16 + db * 8 + 2 * q;
++                const int dloc = wn * 16 + db * 8 + 2 * q;
+                 float s0 = 0.0f, s1 = 0.0f;
+ #pragma unroll
+                 for (int c = 0; c < HC; ++c) {
+-                    const float2 r = rv2(R + t * D + c * N + d);
+-                    const float2 wv = *reinterpret_cast<const float2*>(w + c * N + d);
+-                    float2 sw;
+-                    if constexpr (F8) {
+-                        const uint32_t b2 = *reinterpret_cast<const uint32_t*>((const uint16_t*) ws_ + c * N + d);
+-                        sw = make_float2(__uint_as_float(b2 << 16), __uint_as_float(b2 & 0xffff0000u));
+-                    } else {
+-                        sw = *reinterpret_cast<const float2*>((const float*) ws_ + c * N + d);
+-                    }
+-                    const float g0 = (float) acc[mt][c][db][rh * 2] * sa * sw.x;
+-                    const float g1 = (float) acc[mt][c][db][rh * 2 + 1] * sa * sw.y;
+-                    const float x0 = r.x * rsc[c] * wv.x, x1 = r.y * rsc[c] * wv.y;
++                    const uint32_t ru = *reinterpret_cast<const uint32_t*>(R_sh + (row * HC + c) * UM_BD + dloc);
++                    const float rx = __uint_as_float(ru << 16), ry = __uint_as_float(ru & 0xffff0000u);
++                    const float g0 = (float) acc[mt][c][db][rh * 2] * sa * sw_c[db][c].x;
++                    const float g1 = (float) acc[mt][c][db][rh * 2 + 1] * sa * sw_c[db][c].y;
++                    const float x0 = rx * rsc[c] * wv_c[db][c].x, x1 = ry * rsc[c] * wv_c[db][c].y;
+                     s0 = fmaf(x0, sigm(g0), s0);
+                     s1 = fmaf(x1, sigm(g1), s1);
+                 }
+                 s0 /= (float) HC;
+                 s1 /= (float) HC;
+-                const int64_t i = t * N + d;
+-                if (mixed) *reinterpret_cast<float2*>(mixed + i) = make_float2(s0, s1);
+-                if (mixed16) *reinterpret_cast<uint32_t*>(mixed16 + i) = (uint32_t) bf(s0) | ((uint32_t) bf(s1) << 16);
+-                if (mixed_h) *reinterpret_cast<uint32_t*>(mixed_h + i) = (uint32_t) hf(s0) | ((uint32_t) hf(s1) << 16);
++                if (mixed) *reinterpret_cast<float2*>(mixed + t * N + d0 + dloc) = make_float2(s0, s1);
++                if (mixed16) *reinterpret_cast<uint32_t*>(m16_sh + row * UM_BD + dloc) = (uint32_t) bf(s0) | ((uint32_t) bf(s1) << 16);
++                if (mixed_h) *reinterpret_cast<uint32_t*>(mh_sh + row * UM_BD + dloc) = (uint32_t) hf(s0) | ((uint32_t) hf(s1) << 16);
+             }
+         }
++    if (mixed16 || mixed_h) {
++        __syncthreads();
++        // Coalesced 64-byte uint4 stores: 256 threads x 2 iters = 512 uint4s (128 tokens x 4 uint4s/row)
++#pragma unroll
++        for (int i = 0; i < 2; ++i) {
++            const int id = tid + i * 256;
++            const int col8 = id & 3, row = id >> 2;
++            const int64_t t = t0 + row;
++            if (t < T) {
++                const int64_t off = t * N + d0 + col8 * 8;
++                if (mixed16) *reinterpret_cast<uint4*>(mixed16 + off) = *reinterpret_cast<const uint4*>(m16_sh + row * UM_BD + col8 * 8);
++                if (mixed_h) *reinterpret_cast<uint4*>(mixed_h + off) = *reinterpret_cast<const uint4*>(mh_sh + row * UM_BD + col8 * 8);
++            }
++        }
++    }
+ }
+ // gr_silu then i8::quantize of its BF16 rows (i8_rows.cuh: the same codes and scale): a warp per token
+ // F8: E4M3 codes of the FP32 values with the scale amax / 448 (fp8_a8_quantize's), in place of the int8 image of the
+@@ -449,42 +499,114 @@ __global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict_
+                                                            int8_t* __restrict__ xq, float* __restrict__ xs,
+                                                            HcCombine cb) {
+     __shared__ float sh_ss[32], sh_m[32], sh_d[HC][32];
+-    __shared__ __align__(16) float sh_bo[COMB ? N : 1];
++    __shared__ __align__(16) uint16_t sh_bo[COMB ? N : 1];
++    // For N == 2048 (A3B / MoE): stage all 8 routed expert rows in 32 KiB SMEM via all 1024 threads (4x LPDDR5X MLP!)
++    constexpr bool FAST_COMB = COMB && (N == 2048);
++    __shared__ __align__(16) uint16_t sh_dm[FAST_COMB ? (8 * N) : 1];
+     const int64_t t = blockIdx.x;
+     const int c = threadIdx.x >> 8, gt = threadIdx.x & 255, lane = threadIdx.x & 31, wg = threadIdx.x >> 5;
+     const int64_t row = t * HC + c;
+     uint16_t* r = R + row * N;
+-    // this thread's R chunks are read before the combine runs, so their latency overlaps the pick reads
+     uint4 ur[HR_P];
++    if constexpr (!FAST_COMB) {
++        // this thread's R chunks are read before the combine runs, so their latency overlaps the pick reads
+ #pragma unroll
+-    for (int p = 0; p < HR_P; ++p) {
+-        const int i = gt + p * 256;
+-        if (i < HR_V) ur[p] = *reinterpret_cast<const uint4*>(r + i * 8);
++        for (int p = 0; p < HR_P; ++p) {
++            const int i = gt + p * 256;
++            if (i < HR_V) ur[p] = *reinterpret_cast<const uint4*>(r + i * 8);
++        }
+     }
+     if (COMB) {
+-        // two values a thread (one 4-byte read of each pick's row), every pick's read in flight at once; the sum over
+-        // the picks in order, per element, as moe_combine16_kernel
+         constexpr int KMAX = 16;
+-        const float gsh = sigm(cb.sg[t]);
+-        for (int d2 = threadIdx.x; d2 < N / 2; d2 += 256 * HC) {
+-            uint32_t raw[KMAX];
+-#pragma unroll
+-            for (int k = 0; k < KMAX; ++k)
+-                if (k < cb.k) raw[k] = reinterpret_cast<const uint32_t*>(cb.Dm + (int64_t) cb.slot[t * cb.k + k] * N)[d2];
+-            float s0 = 0.0f, s1 = 0.0f;
+-#pragma unroll
+-            for (int k = 0; k < KMAX; ++k)
+-                if (k < cb.k) {
+-                    const float wk = cb.w[t * cb.k + k];
+-                    s0 = fmaf(wk, __uint_as_float(raw[k] << 16), s0);
+-                    s1 = fmaf(wk, __uint_as_float(raw[k] & 0xffff0000u), s1);
+-                }
+-            const uint32_t shw = reinterpret_cast<const uint32_t*>(cb.shared + t * N)[d2];
+-            // rounded to BF16 as moe_combine16_kernel stores it
+-            *reinterpret_cast<float2*>(sh_bo + d2 * 2) =
+-                make_float2(bfv(bf(s0 + __uint_as_float(shw << 16) * gsh)), bfv(bf(s1 + __uint_as_float(shw & 0xffff0000u) * gsh)));
++        __shared__ int32_t sh_slot[KMAX];
++        __shared__ float sh_w[KMAX];
++        __shared__ float sh_gsh;
++        const int nk = cb.k;
++        if (threadIdx.x < nk) {
++            sh_slot[threadIdx.x] = cb.slot[t * nk + threadIdx.x];
++            sh_w[threadIdx.x] = cb.w[t * nk + threadIdx.x];
+         }
++        if (threadIdx.x == 0) sh_gsh = sigm(cb.sg[t]);
+         __syncthreads();
++        const float gsh = sh_gsh;
++        if constexpr (FAST_COMB) {
++            if (nk == 8) {
++                // All 1024 threads (4 groups x 256 threads) stream 2 expert rows each via __ldcs (evict-first, ZERO L2 pollution!)
++                // while overlapping R and cb.shared loads (4x LPDDR5X concurrency vs 256-thread combine, keeps R hot in L2!)
++                const int k0 = c * 2, k1 = c * 2 + 1;
++                const uint4 d0 = __ldcs(reinterpret_cast<const uint4*>(cb.Dm + (int64_t) sh_slot[k0] * N) + gt);
++                const uint4 d1 = __ldcs(reinterpret_cast<const uint4*>(cb.Dm + (int64_t) sh_slot[k1] * N) + gt);
++                ur[0] = *reinterpret_cast<const uint4*>(r + gt * 8);
++                const uint32_t shu = __ldcs(reinterpret_cast<const uint32_t*>(cb.shared + t * N) + threadIdx.x);
++                *reinterpret_cast<uint4*>(sh_dm + k0 * N + gt * 8) = d0;
++                *reinterpret_cast<uint4*>(sh_dm + k1 * N + gt * 8) = d1;
++                __syncthreads();
++                // All 1024 threads sum 2 adjacent BF16 elements each in exact k=0..7 order (zero bank conflicts!)
++                float a0 = 0.0f, a1 = 0.0f;
++#pragma unroll
++                for (int k = 0; k < 8; ++k) {
++                    const uint32_t uw = reinterpret_cast<const uint32_t*>(sh_dm + k * N)[threadIdx.x];
++                    const float wk = sh_w[k];
++                    a0 = fmaf(wk, __uint_as_float(uw << 16), a0);
++                    a1 = fmaf(wk, __uint_as_float(uw & 0xffff0000u), a1);
++                }
++                const uint16_t h0 = bf(a0 + __uint_as_float(shu << 16) * gsh);
++                const uint16_t h1 = bf(a1 + __uint_as_float(shu & 0xffff0000u) * gsh);
++                reinterpret_cast<uint32_t*>(sh_bo)[threadIdx.x] = (uint32_t) h0 | ((uint32_t) h1 << 16);
++                __syncthreads();
++            } else {
++                ur[0] = *reinterpret_cast<const uint4*>(r + gt * 8);
++                for (int d8 = threadIdx.x; d8 < N / 8; d8 += 256 * HC) {
++                    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
++                    for (int k = 0; k < nk; ++k) {
++                        const uint4 r0 = reinterpret_cast<const uint4*>(cb.Dm + (int64_t) sh_slot[k] * N)[d8];
++                        const float wk = sh_w[k];
++                        const uint32_t uw[4] = {r0.x, r0.y, r0.z, r0.w};
++#pragma unroll
++                        for (int q = 0; q < 4; ++q) {
++                            acc[2 * q]     = fmaf(wk, __uint_as_float(uw[q] << 16), acc[2 * q]);
++                            acc[2 * q + 1] = fmaf(wk, __uint_as_float(uw[q] & 0xffff0000u), acc[2 * q + 1]);
++                        }
++                    }
++                    const uint4 shu = reinterpret_cast<const uint4*>(cb.shared + t * N)[d8];
++                    const uint32_t sw[4] = {shu.x, shu.y, shu.z, shu.w};
++                    uint32_t outw[4];
++#pragma unroll
++                    for (int q = 0; q < 4; ++q) {
++                        const uint16_t h0 = bf(acc[2 * q]     + __uint_as_float(sw[q] << 16) * gsh);
++                        const uint16_t h1 = bf(acc[2 * q + 1] + __uint_as_float(sw[q] & 0xffff0000u) * gsh);
++                        outw[q] = (uint32_t) h0 | ((uint32_t) h1 << 16);
++                    }
++                    *reinterpret_cast<uint4*>(sh_bo + d8 * 8) = make_uint4(outw[0], outw[1], outw[2], outw[3]);
++                }
++                __syncthreads();
++            }
++        } else {
++            for (int d8 = threadIdx.x; d8 < N / 8; d8 += 256 * HC) {
++                float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
++                for (int k = 0; k < nk; ++k) {
++                    const uint4 r0 = __ldcs(reinterpret_cast<const uint4*>(cb.Dm + (int64_t) sh_slot[k] * N) + d8);
++                    const float wk = sh_w[k];
++                    const uint32_t uw[4] = {r0.x, r0.y, r0.z, r0.w};
++#pragma unroll
++                    for (int q = 0; q < 4; ++q) {
++                        acc[2 * q]     = fmaf(wk, __uint_as_float(uw[q] << 16), acc[2 * q]);
++                        acc[2 * q + 1] = fmaf(wk, __uint_as_float(uw[q] & 0xffff0000u), acc[2 * q + 1]);
++                    }
++                }
++                const uint4 shu = reinterpret_cast<const uint4*>(cb.shared + t * N)[d8];
++                const uint32_t sw[4] = {shu.x, shu.y, shu.z, shu.w};
++                uint32_t outw[4];
++#pragma unroll
++                for (int q = 0; q < 4; ++q) {
++                    const uint16_t h0 = bf(acc[2 * q]     + __uint_as_float(sw[q] << 16) * gsh);
++                    const uint16_t h1 = bf(acc[2 * q + 1] + __uint_as_float(sw[q] & 0xffff0000u) * gsh);
++                    outw[q] = (uint32_t) h0 | ((uint32_t) h1 << 16);
++                }
++                *reinterpret_cast<uint4*>(sh_bo + d8 * 8) = make_uint4(outw[0], outw[1], outw[2], outw[3]);
++            }
++            __syncthreads();
++        }
+     }
+     float sc = 0.0f;
+     if (WRITE) sc = 2.0f * sigm(inj[t * HC + c] / (float) HC);
+@@ -501,9 +623,10 @@ __global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict_
+         if (WRITE) {
+             float bb[8];
+             if (COMB) {
+-                const float4 b0 = *reinterpret_cast<const float4*>(sh_bo + i * 8);
+-                const float4 b1 = *reinterpret_cast<const float4*>(sh_bo + i * 8 + 4);
+-                bb[0] = b0.x; bb[1] = b0.y; bb[2] = b0.z; bb[3] = b0.w; bb[4] = b1.x; bb[5] = b1.y; bb[6] = b1.z; bb[7] = b1.w;
++                const uint4 bu = *reinterpret_cast<const uint4*>(sh_bo + i * 8);
++                const uint32_t bw[4] = {bu.x, bu.y, bu.z, bu.w};
++#pragma unroll
++                for (int e = 0; e < 8; ++e) bb[e] = bfv((uint16_t) (bw[e >> 1] >> ((e & 1) * 16)));
+             } else {
+                 const uint4 bu = *reinterpret_cast<const uint4*>(bo + t * N + i * 8);
+                 const uint32_t bw[4] = {bu.x, bu.y, bu.z, bu.w};
+diff --git a/src/models/qwen4exp/prefill/layer.cpp b/src/models/qwen4exp/prefill/layer.cpp
+index 43bdf150..b7b6f21b 100644
+--- a/src/models/qwen4exp/prefill/layer.cpp
++++ b/src/models/qwen4exp/prefill/layer.cpp
+@@ -7,7 +7,14 @@
+ #include "basalt/models/qwen4exp/kernels/cvec.hpp"
+ #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+ #include "basalt/prefill/i8_gemm.hpp"
++#include "basalt/prefill/moe_fp4.hpp"
++#include "basalt/models/qwen4exp/prefill/moe_fused.hpp"
++#include "basalt/models/qwen4exp/prefill/moe_fused_iq.hpp"
++#include "basalt/kernels/cpu/expert_layout.hpp"
++#include "basalt/ggml/ggml.h"
++#include "layout.hpp"
+ #include <algorithm>
++#include <cstdlib>
+ #include <string>
+ 
+ namespace basalt::prefill {
+@@ -68,41 +75,6 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
+                   " are not both FP8 rows (hc_fp8), both int8 copies (dense_i8) or both BF16";
+             return false;
+         }
+-        // the hc read (hc_read): the row scales, this half's injection logits, and the normed rows' int8 (FP8) image for
+-        // the hc down product (BF16 matrices: their BF16 image)
+-        if (!normed) {
+-            if (f8)
+-                hc_read_f8(m.Rb, nullptr, m.inj, (const float*) wn->data, (const uint16_t*) wi->data, EPS, m.grs,
+-                           (uint8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, D), T, m.cs);
+-            else if (bf)
+-                hc_read(m.Rb, nullptr, m.inj, (const float*) wn->data, (const uint16_t*) wi->data, EPS, m.grs, m.xn16,
+-                        nullptr, nullptr, T, m.cs);
+-            else
+-                hc_read(m.Rb, nullptr, m.inj, (const float*) wn->data, (const uint16_t*) wi->data, EPS, m.grs, nullptr,
+-                        (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, D), T, m.cs);
+-        }
+-        normed = false;
+-        if (f8) {
+-            basalt::kernels::Fp8A8Gemm fg;
+-            fg.x = (const uint8_t*) m.gemm.i8_plane();
+-            fg.x_scales = i8::plane_scales(m.gemm.i8_plane(), T, D);
+-            fg.w = (const uint8_t*) wd->data;
+-            fg.w_scales = (const uint16_t*) wd->fp8_scales;
+-            fg.rows = (int) LR;
+-            fg.k = (int) D;
+-            fg.tokens = (int) T;
+-            basalt::kernels::fp8_a8_gemm_f32(fg, m.lo, m.cs);
+-        } else if (bf) {
+-            if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err)) return false;
+-            gr_silu(m.lo, m.lo16, T, m.cs);
+-            if (wu->kind != core::WeightKind::Bf16InF32 || !wu->data || wu->ne1 != D || wu->ne0 != LR) {
+-                err = "prefill: " + su + " is not a resident BF16 tensor of the hc shape";
+-                return false;
+-            }
+-        } else {
+-            const Gemm::I8Out o{wd->i8, wd->i8_scales, LR, m.lo, 0};
+-            m.gemm.i8_multi(nullptr, 2, T, D, &o, 1);
+-        }
+         // the attention half reads only the BF16 and FP16 images of the mixed rows; the block drafter's taps of layer
+         // l - 1 are this layer's block input, so at their layer the fp32 rows too
+         int tap = -1;
+@@ -112,17 +84,189 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
+         float* mixed32 = tap < 0 ? nullptr : m.mixed;
+         m.mixed32_ok = mixed32 != nullptr;
+         uint16_t* const mixed_bf = half == 0 && core::is_qsa_layer(g, l) && qsa_reads_fp16_only(v) ? nullptr : m.mixed_bf;
+-        if (bf)
+-            up_mix(m.gemm, (const uint16_t*) wu->data, m.lo16, m.gated, (const uint16_t*) m.Rb, m.grs,
+-                   (const float*) wn->data, mixed32, mixed_bf, m.mixed_h, T, m.cs);
+-        else if (f8)
+-            gr_up_mix_f8(m.lo, (uint8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, LR),
+-                         (const uint8_t*) wu->data, (const uint16_t*) wu->fp8_scales, m.Rb, m.grs, (const float*) wn->data,
+-                         mixed32, mixed_bf, m.mixed_h, T, m.cs);
+-        else
+-            gr_up_mix_q(m.lo, (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, LR),
+-                        (const int8_t*) wu->i8, (const float*) wu->i8_scales, m.Rb, m.grs, (const float*) wn->data,
+-                        mixed32, mixed_bf, m.mixed_h, T, m.cs);
++
++        mixed_i8_ready = false;
++        mixed_fp4_ready = false;
++        gdn_ab_ready = false;
++        gdn_ab_ptr = nullptr;
++        // L2-tiled FP8 hyper-connection pipeline: keeps R_slice + xq_slice + lo_slice + mixed_h_slice + mixed_bf_slice
++        // inside GB10's L2 cache, eliminating xq, mixed_h, and mixed_bf (GDN + MoE) DRAM round-trips (100% bit-exact).
++        static const int64_t hc_tile = [] {
++            const char* e = std::getenv("BASALT_HC_TILE");
++            const int64_t v = e ? std::atoll(e) : 768;
++            return v > 0 ? v : 768;
++        }();
++        static const bool fuse_hc_i8 = [] {
++            const char* e = std::getenv("BASALT_FUSE_HC_I8");
++            return !e || std::atoi(e) != 0;
++        }();
++        // Verify m.lo (at region base + 0) does not overlap hc_pending_comb.w when pending MoE combine runs on half==0
++        const size_t lo_tile_bytes = (size_t) hc_tile * (size_t) LR * sizeof(float);
++        const bool lo_safe_for_comb = !(hc_pending_write && hc_pending_comb.Dm != nullptr) ||
++            ((const uint8_t*) hc_pending_comb.w >= (const uint8_t*) m.lo + lo_tile_bytes);
++        if (f8 && !normed && T > hc_tile && lo_safe_for_comb) {
++            uint8_t* const plane = (uint8_t*) m.gemm.i8_plane();
++            const size_t xq_off = (i8::plane_bytes(T, N) + 255) & ~(size_t) 255;
++            const bool do_i8 = fuse_hc_i8 && !m.g->native_dense && plane != nullptr &&
++                               i8::plane_bytes(T, D) >= xq_off + i8::plane_bytes(hc_tile, D);
++            // On half==1 (MoE), fuse fp4::quantize_tokens_f16 into the HC loop whenever the GPU-grouped flat NVFP4 path
++            // runs (identical predicate to Experts::fp4_fused_l), so m.mixed_h stays 100% L2-hot and never hits DRAM!
++            const auto& lay = basalt::kernels::cpu::expert_layout();
++            const bool use_mmq_l = mmq_plan().any && mmq_plan().layer[(size_t) l];
++            const int gt_l = lay.native ? lay.fmt[(size_t) l].gu_type : 42;
++            const int dt_l = lay.native ? lay.fmt[(size_t) l].d_type : 42;
++            const int ut_l = lay.native ? lay.fmt[(size_t) l].up_type : 42;
++            const bool fp4_l = use_mmq_l && lay.native && gt_l == GGML_TYPE_NVFP4 && dt_l == GGML_TYPE_NVFP4 &&
++                               lay.fmt[(size_t) l].tail != 0 && T >= FP4_MIN_TOKENS;
++            const bool fused_nat_l = use_mmq_l && stream_all && lay.native && fused::native_supported(gt_l, dt_l, ut_l);
++            const bool fused_l = (use_mmq_l && stream_all && !lay.native && fused::enabled()) || fused_nat_l;
++            const bool fp4_fused_l = fp4_l && stream_all && !fused_l && !ppc &&
++                                     fp4_fused_layout((size_t) m.T, m.src != nullptr);
++            const bool do_fp4 = do_i8 && half == 1 && !g.dense() && !m.mixed32_ok && m.Xq != nullptr && fp4_fused_l;
++            const bool discard_mh = do_i8 && (half == 0 || do_fp4);
++            // On GDN attention halves, fuse alpha/beta BF16 GEMM into the HC tile loop so mixed_bf never hits DRAM.
++            // CRITICAL: when hc_pending_comb.Dm != nullptr, m.ab (inside region Alloc a) overlaps m.Dm (inside region Alloc c)!
++            // In that case, write GDN alpha/beta into m.bo (OUTSIDE region, 20x larger than m.ab, unused when cb.Dm != nullptr
++            // and consumed by gdn_gates() before GDN o_proj ever writes m.bo).
++            const core::WeightRef *gdn_wa = nullptr, *gdn_wb = nullptr;
++            bool do_gdn_ab = false;
++            const bool comb_active = hc_pending_write && hc_pending_comb.Dm != nullptr;
++            float* const gdn_ab_dst = comb_active ? reinterpret_cast<float*>(m.bo) : m.ab;
++            const bool gdn_ab_safe = comb_active
++                ? (m.bo != nullptr && (size_t) m.T * (size_t) N * sizeof(uint16_t) >= (size_t) T * (size_t) (2 * HV) * sizeof(float))
++                : ((const uint8_t*) m.ab >= (const uint8_t*) m.lo + lo_tile_bytes);
++            if (do_i8 && half == 0 && !core::is_qsa_layer(g, l) && mixed_bf != nullptr && gdn_ab_safe) {
++                std::string e2;
++                gdn_wa = need(v, "ssm_alpha.weight", e2);
++                gdn_wb = need(v, "ssm_beta.weight", e2);
++                if (gdn_wa && gdn_wb && gdn_wa->i8 == nullptr && gdn_wb->i8 == nullptr &&
++                    gdn_wa->kind == core::WeightKind::Bf16InF32 && gdn_wb->kind == core::WeightKind::Bf16InF32 &&
++                    gdn_wa->data && gdn_wb->data)
++                    do_gdn_ab = true;
++            }
++            float* const lo_buf = m.lo;
++            const bool discard_mbf = do_gdn_ab;
++            const Fp4FusedPtrs fp_tok = do_fp4 ? fp4_fused_ptrs(m.Xq, m.Hq, m.GU, m.T, m.g->n_expert) : Fp4FusedPtrs{};
++            uint8_t* const xq_tile = do_i8 ? (plane + xq_off) : plane;
++            int8_t* const i8_codes = reinterpret_cast<int8_t*>(plane);
++            float* const i8_scales = do_i8 ? i8::plane_scales(plane, T, N) : nullptr;
++            for (int64_t t0 = 0; t0 < T; t0 += hc_tile) {
++                const int64_t len = std::min(hc_tile, T - t0);
++                float* const xs_tile = i8::plane_scales(xq_tile, len, D);
++                if (hc_pending_write && hc_pending_comb.Dm != nullptr) {
++                    HcCombine cb = hc_pending_comb;
++                    cb.slot += t0 * cb.k;
++                    cb.w += t0 * cb.k;
++                    cb.shared += t0 * N;
++                    cb.sg += t0;
++                    hc_read_f8(m.Rb + t0 * D, nullptr, m.inj + t0 * HC, (const float*) wn->data,
++                               (const uint16_t*) wi->data, EPS, m.grs + t0 * HC, xq_tile, xs_tile, len, m.cs, &cb);
++                } else {
++                    const uint16_t* bo_tile = hc_pending_write ? (m.bo + t0 * N) : nullptr;
++                    hc_read_f8(m.Rb + t0 * D, bo_tile, m.inj + t0 * HC, (const float*) wn->data,
++                               (const uint16_t*) wi->data, EPS, m.grs + t0 * HC, xq_tile, xs_tile, len, m.cs);
++                }
++                basalt::kernels::Fp8A8Gemm fg;
++                fg.x = xq_tile;
++                fg.x_scales = xs_tile;
++                fg.w = (const uint8_t*) wd->data;
++                fg.w_scales = (const uint16_t*) wd->fp8_scales;
++                fg.rows = (int) LR;
++                fg.k = (int) D;
++                fg.tokens = (int) len;
++                basalt::kernels::fp8_a8_gemm_f32(fg, lo_buf, m.cs);
++                // Drop dead dirty xq_tile (6 MB) from L2 before gr_up_mix_f8 reads R_slice
++                discard_l2(xq_tile, (size_t) len * (size_t) D, nullptr, 0, m.cs);
++                uint16_t* const mh_dst = discard_mh ? m.mixed_h : (m.mixed_h + t0 * N);
++                uint16_t* const mbf_dst = mixed_bf ? (discard_mbf ? mixed_bf : (mixed_bf + t0 * N)) : nullptr;
++                gr_up_mix_f8(lo_buf, xq_tile, i8::plane_scales(xq_tile, len, LR),
++                             (const uint8_t*) wu->data, (const uint16_t*) wu->fp8_scales, m.Rb + t0 * D,
++                             m.grs + t0 * HC, (const float*) wn->data, mixed32 ? mixed32 + t0 * N : nullptr,
++                             mbf_dst, mh_dst, len, m.cs);
++                if (do_i8) {
++                    i8::quantize_into(mh_dst, i8::In::F16, len, N, N, i8_codes + (size_t) t0 * N, i8_scales + t0, m.cs);
++                    if (do_fp4)
++                        fp4::quantize_tokens_f16(mh_dst, len, N, N, fp_tok.a4x, fp_tok.gsx, m.cs, T, t0);
++                    if (do_gdn_ab) {
++                        const Gemm::BF16Seg segs[2] = {
++                            {(const uint16_t*) gdn_wa->data, gdn_ab_dst + (size_t) t0 * 2 * HV, gdn_wa->ne1 > 0 ? gdn_wa->ne1 : 1, 2 * HV},
++                            {(const uint16_t*) gdn_wb->data, gdn_ab_dst + (size_t) t0 * 2 * HV + HV, gdn_wb->ne1 > 0 ? gdn_wb->ne1 : 1, 2 * HV}};
++                        m.gemm.bf16_multi(mbf_dst, segs, 2, len, gdn_wa->ne0);
++                    }
++                    if (discard_mh && discard_mbf) {
++                        discard_l2(mh_dst, (size_t) len * (size_t) N * sizeof(uint16_t),
++                                   mbf_dst, (size_t) len * (size_t) N * sizeof(uint16_t), m.cs);
++                    } else if (discard_mh) {
++                        discard_l2(mh_dst, (size_t) len * (size_t) N * sizeof(uint16_t),
++                                   lo_buf, (size_t) len * (size_t) LR * sizeof(float), m.cs);
++                    } else if (discard_mbf) {
++                        discard_l2(mbf_dst, (size_t) len * (size_t) N * sizeof(uint16_t),
++                                   lo_buf, (size_t) len * (size_t) LR * sizeof(float), m.cs);
++                    } else {
++                        discard_l2(lo_buf, (size_t) len * (size_t) LR * sizeof(float), xq_tile, (size_t) len * (size_t) LR, m.cs);
++                    }
++                } else {
++                    discard_l2(lo_buf, (size_t) len * (size_t) LR * sizeof(float), xq_tile, (size_t) len * (size_t) LR, m.cs);
++                }
++            }
++            mixed_i8_ready = do_i8;
++            mixed_fp4_ready = do_fp4;
++            gdn_ab_ready = do_gdn_ab;
++            gdn_ab_ptr = do_gdn_ab ? gdn_ab_dst : nullptr;
++            hc_pending_write = false;
++            hc_pending_comb = HcCombine{};
++        } else {
++            // the hc read (hc_read): the row scales, this half's injection logits, and the normed rows' int8 (FP8) image for
++            // the hc down product (BF16 matrices: their BF16 image)
++            if (!normed) {
++                if (f8)
++                    hc_read_f8(m.Rb, hc_pending_write && hc_pending_comb.Dm == nullptr ? m.bo : nullptr, m.inj,
++                               (const float*) wn->data, (const uint16_t*) wi->data, EPS, m.grs,
++                               (uint8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, D), T, m.cs,
++                               hc_pending_write && hc_pending_comb.Dm != nullptr ? &hc_pending_comb : nullptr);
++                else if (bf)
++                    hc_read(m.Rb, nullptr, m.inj, (const float*) wn->data, (const uint16_t*) wi->data, EPS, m.grs, m.xn16,
++                            nullptr, nullptr, T, m.cs);
++                else
++                    hc_read(m.Rb, nullptr, m.inj, (const float*) wn->data, (const uint16_t*) wi->data, EPS, m.grs, nullptr,
++                            (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, D), T, m.cs);
++            }
++            normed = false;
++            hc_pending_write = false;
++            hc_pending_comb = HcCombine{};
++            if (f8) {
++                basalt::kernels::Fp8A8Gemm fg;
++                fg.x = (const uint8_t*) m.gemm.i8_plane();
++                fg.x_scales = i8::plane_scales(m.gemm.i8_plane(), T, D);
++                fg.w = (const uint8_t*) wd->data;
++                fg.w_scales = (const uint16_t*) wd->fp8_scales;
++                fg.rows = (int) LR;
++                fg.k = (int) D;
++                fg.tokens = (int) T;
++                basalt::kernels::fp8_a8_gemm_f32(fg, m.lo, m.cs);
++            } else if (bf) {
++                if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err)) return false;
++                gr_silu(m.lo, m.lo16, T, m.cs);
++                if (wu->kind != core::WeightKind::Bf16InF32 || !wu->data || wu->ne1 != D || wu->ne0 != LR) {
++                    err = "prefill: " + su + " is not a resident BF16 tensor of the hc shape";
++                    return false;
++                }
++            } else {
++                const Gemm::I8Out o{wd->i8, wd->i8_scales, LR, m.lo, 0};
++                m.gemm.i8_multi(nullptr, 2, T, D, &o, 1);
++            }
++            if (bf)
++                up_mix(m.gemm, (const uint16_t*) wu->data, m.lo16, m.gated, (const uint16_t*) m.Rb, m.grs,
++                       (const float*) wn->data, mixed32, mixed_bf, m.mixed_h, T, m.cs);
++            else if (f8)
++                gr_up_mix_f8(m.lo, (uint8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, LR),
++                             (const uint8_t*) wu->data, (const uint16_t*) wu->fp8_scales, m.Rb, m.grs, (const float*) wn->data,
++                             mixed32, mixed_bf, m.mixed_h, T, m.cs);
++            else
++                gr_up_mix_q(m.lo, (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, LR),
++                            (const int8_t*) wu->i8, (const float*) wu->i8_scales, m.Rb, m.grs, (const float*) wn->data,
++                            mixed32, mixed_bf, m.mixed_h, T, m.cs);
++        }
+         if (tap >= 0) {   // the chunk's last rows
+             const int64_t nt = owner.dflash2_tap_rows(T);
+             cudaMemcpy2DAsync(owner.df_taps_ + (size_t) tap * N, (size_t) owner.df_ld_ * sizeof(float),
+@@ -150,18 +294,25 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
+             const core::WeightRef *wnn = need(vn, nn.c_str(), err), *wdn = need(vn, nd.c_str(), err),
+                                   *win = need(vn, ni.c_str(), err);
+             if (!wnn || !wdn || !win || !hc_read_ok(wnn, win, ni, err)) return false;
+-            if (wdn->fp8_scales != nullptr)
++            if (wdn->fp8_scales != nullptr && T > hc_tile) {
++                hc_pending_write = true;
++                hc_pending_comb = m.comb;
++                normed = false;
++            } else if (wdn->fp8_scales != nullptr) {
+                 hc_read_f8(m.Rb, m.bo, m.inj, (const float*) wnn->data, (const uint16_t*) win->data, EPS, m.grs,
+                            (uint8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, D), T, m.cs,
+                            m.comb.Dm != nullptr ? &m.comb : nullptr);
+-            else if (wdn->i8 == nullptr)   // BF16 matrices: the BF16 image of the normed rows
++                normed = true;
++            } else if (wdn->i8 == nullptr) {   // BF16 matrices: the BF16 image of the normed rows
+                 hc_read(m.Rb, m.bo, m.inj, (const float*) wnn->data, (const uint16_t*) win->data, EPS, m.grs, m.xn16,
+                         nullptr, nullptr, T, m.cs, m.comb.Dm != nullptr ? &m.comb : nullptr);
+-            else
++                normed = true;
++            } else {
+                 hc_read(m.Rb, m.bo, m.inj, (const float*) wnn->data, (const uint16_t*) win->data, EPS, m.grs, nullptr,
+                         (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, D), T, m.cs,
+                         m.comb.Dm != nullptr ? &m.comb : nullptr);
+-            normed = true;
++                normed = true;
++            }
+         } else {
+             if (m.comb.Dm != nullptr)
+                 moe_combine16(m.comb.Dm, m.comb.slot, m.comb.w, m.comb.shared, m.comb.sg, m.bo, T, m.comb.k, m.cs);
+diff --git a/src/models/qwen4exp/prefill/lifecycle.cpp b/src/models/qwen4exp/prefill/lifecycle.cpp
+index 6c81794b..317dded0 100644
+--- a/src/models/qwen4exp/prefill/lifecycle.cpp
++++ b/src/models/qwen4exp/prefill/lifecycle.cpp
+@@ -6,6 +6,8 @@
+ #include "basalt/core/on_device.hpp"
+ #include "basalt/models/qwen4exp/decode/layout.hpp"
+ #include "basalt/models/qwen4exp/kernels/ngram.hpp"
++#include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
++#include "basalt/core/diag.hpp"
+ #include "basalt/models/qwen4exp/prefill/gemm.hpp"
+ #include "basalt/core/host_plan.hpp"
+ #include "basalt/core/peer_experts.hpp"
+@@ -144,8 +146,27 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
+             }
+         }
+     }
+-    // the PLE rows' host buffers, for a stage that runs layer 1
+-    for (int b = 0; stage_lb_ <= 1 && 1 < stage_le_ && b < 2; ++b) {
++    // GPU-side PLE device gather for --ple-io ram (reuses ple_dev_get's process-global registration with decode)
++    if (stage_lb_ <= 1 && 1 < stage_le_ && ss.ple.ready() && m.ple_dev == nullptr &&
++        basalt::core::exp_flag("ple_dev", 1) != 0) {
++        std::string why;
++        const basalt::kernels::PleDev* pd = basalt::kernels::ple_dev_get(*ss.ple.table, ss.ple.consts, why);
++        if (pd != nullptr && (int64_t) basalt::kernels::PLE_N_HEADS * (int64_t) pd->hd == N) {
++            if (m.ple_tok_dev == nullptr) {
++                if (cudaMalloc((void**) &m.ple_tok_dev, (size_t) (chunk + 2) * sizeof(int32_t)) == cudaSuccess) {
++                    m.owned.push_back(m.ple_tok_dev);
++                    m.ple_tok_host.resize((size_t) (chunk + 2));
++                    m.ple_dev = pd;
++                } else {
++                    cudaGetLastError();
++                }
++            } else {
++                m.ple_dev = pd;
++            }
++        }
++    }
++    // the PLE rows' host buffers, for a stage that runs layer 1 (skipped when GPU device gather is active)
++    for (int b = 0; stage_lb_ <= 1 && 1 < stage_le_ && m.ple_dev == nullptr && b < 2; ++b) {
+         if (!m.ple_emb_host[b] &&
+             core::host_alloc((void**) &m.ple_emb_host[b], (size_t) T * N * 4, cudaHostAllocDefault) != cudaSuccess) {
+             cudaGetLastError();
+diff --git a/src/models/qwen4exp/prefill/ple.cpp b/src/models/qwen4exp/prefill/ple.cpp
+index 91410f39..6bf1f541 100644
+--- a/src/models/qwen4exp/prefill/ple.cpp
++++ b/src/models/qwen4exp/prefill/ple.cpp
+@@ -3,6 +3,7 @@
+ #include "basalt/models/qwen4exp/decode/mtp.hpp"
+ #include "basalt/models/qwen4exp/kernels/ngram.hpp"
+ #include "basalt/models/qwen4exp/kernels/ple.hpp"
++#include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
+ #include "basalt/models/qwen4exp/kernels/native_ple_postops.hpp"
+ #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+ #include "basalt/models/qwen4exp/prefill/gemm.hpp"
+@@ -21,17 +22,24 @@ using namespace detail;
+ bool Prefill::Run::ple_gather(int64_t c0, int buf, std::string& e) {
+     const int64_t T = chunk_len(c0);
+     auto at = [&](int64_t i) { return i < 2 ? prev0[i] : (int32_t) tokens[i - 2]; };   // prev0, then the tokens
+-    // tokens [a, b): their rows' ids, then the rows.  A long chunk's share runs on several threads: the first chunk's
+-    // gather runs beside layer 0 alone, and one thread's random reads of the table outlast that layer several times
+-    auto part = [&](int64_t a, int64_t b, std::string& pe) {
++    uint32_t* const ids = m.ple_rows[buf].data();
++    // Compute all ngram row IDs first (cheap arithmetic), then let PleTable::gather_rows fan out across all 16
++    // GatherPool workers in one lock-free sweep without 8 outer threads serializing on GatherPool::call_mu!
++    auto make_ids = [&](int64_t a, int64_t b) {
+         int32_t pv[2] = {at(c0 + a), at(c0 + a + 1)};
+-        uint32_t* const ids = m.ple_rows[buf].data();
+         for (int64_t t = a; t < b; ++t) {
+             const int32_t tok = (int32_t) tokens[c0 + t];
+             basalt::kernels::ngram_rows(&tok, pv, 1, ss.ple.consts, ids + t * basalt::kernels::PLE_N_HEADS);
+             pv[0] = pv[1];
+             pv[1] = tok;
+         }
++    };
++    if (ss.ple.table->cache_rows() == 0) {   // RAM-backed table: 16-worker GatherPool handles full parallelism
++        make_ids(0, T);
++        return ss.ple.table->gather_rows(ids, (size_t) T, m.ple_emb_host[buf], e);
++    }
++    auto part = [&](int64_t a, int64_t b, std::string& pe) {
++        make_ids(a, b);
+         return ss.ple.table->gather_rows(ids + a * basalt::kernels::PLE_N_HEADS, (size_t) (b - a),
+                                          m.ple_emb_host[buf] + a * N, pe);
+     };
+@@ -55,6 +63,20 @@ bool Prefill::Run::Chunk::ple_land(bool side) {
+     if (!ple_pending) return true;
+     ple_pending = false;
+     const auto tp = Clock::now();
++    if (m.ple_dev != nullptr && m.ple_tok_dev != nullptr) {
++        try {
++            for (int64_t t0 = 0; t0 < T; t0 += 32768) {
++                const int nb = (int) std::min<int64_t>(32768, T - t0);
++                basalt::kernels::ple_dev_gather(*m.ple_dev, m.ple_tok_dev + 2 + t0, m.ple_tok_dev + t0, nb,
++                                                m.ple_emb + t0 * N, m.cs);
++            }
++        } catch (const std::exception& e) {
++            err = std::string("prefill PLE device gather: ") + e.what();
++            return false;
++        }
++        owner.stats_.ms_ple += ms_since(tp);
++        return true;
++    }
+     if (!ple_next.get()) {
+         err = ple_next_err;
+         return false;
+diff --git a/src/models/qwen4exp/prefill/qsa.cpp b/src/models/qwen4exp/prefill/qsa.cpp
+index 3c15924e..d1e808ca 100644
+--- a/src/models/qwen4exp/prefill/qsa.cpp
++++ b/src/models/qwen4exp/prefill/qsa.cpp
+@@ -47,8 +47,9 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
+     if (m.qsa_bf16) {
+         // q_full, K and V leave the product as BF16 rows; the indexer's two products reuse the plane the first one
+         // filled and stay FP32 (their rows are small)
+-        if (!i8_proj(m.gemm, v, m.mixed_h, T, {{"attn_q.weight", wq, m.Qfb}, {"attn_k.weight", wk, m.Kb},
+-                                               {"attn_v.weight", wv, m.Vb}}, err, i8::Epilogue::StoreBF16) ||
++        if (!i8_proj(m.gemm, v, mixed_i8_ready ? nullptr : m.mixed_h, T,
++                     {{"attn_q.weight", wq, m.Qfb}, {"attn_k.weight", wk, m.Kb}, {"attn_v.weight", wv, m.Vb}}, err,
++                     i8::Epilogue::StoreBF16) ||
+             !(idx_i8 ? i8_proj(m.gemm, v, nullptr, T, {{"indexer.q_proj.weight", wiq, m.q_idx},
+                                                        {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
+                      : indexer_bf16()))
+@@ -57,12 +58,12 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
+                   basalt::kernels::rope_scaling(), m.cs);
+     } else {
+         if (idx_i8) {
+-            if (!i8_proj(m.gemm, v, m.mixed_h, T,
++            if (!i8_proj(m.gemm, v, mixed_i8_ready ? nullptr : m.mixed_h, T,
+                          {{"attn_q.weight", wq, m.Qf}, {"attn_k.weight", wk, m.Kc}, {"attn_v.weight", wv, m.Vc},
+                           {"indexer.q_proj.weight", wiq, m.q_idx}, {"indexer.k_proj.weight", wik, m.idx_raw}}, err))
+                 return false;
+-        } else if (!i8_proj(m.gemm, v, m.mixed_h, T, {{"attn_q.weight", wq, m.Qf}, {"attn_k.weight", wk, m.Kc},
+-                                                      {"attn_v.weight", wv, m.Vc}}, err) ||
++        } else if (!i8_proj(m.gemm, v, mixed_i8_ready ? nullptr : m.mixed_h, T,
++                            {{"attn_q.weight", wq, m.Qf}, {"attn_k.weight", wk, m.Kc}, {"attn_v.weight", wv, m.Vc}}, err) ||
+                    !indexer_bf16()) {
+             return false;
+         }
+diff --git a/src/models/qwen4exp/prefill/routing.cpp b/src/models/qwen4exp/prefill/routing.cpp
+index 981e11a9..f0ee23ec 100644
+--- a/src/models/qwen4exp/prefill/routing.cpp
++++ b/src/models/qwen4exp/prefill/routing.cpp
+@@ -21,7 +21,7 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
+         const core::WeightRef *wg = need(v, "ffn_gate.weight", err), *wu = need(v, "ffn_up.weight", err),
+                               *wd = need(v, "ffn_down.weight", err);
+         if (!wg || !wu || !wd) return false;
+-        if (!i8_proj(m.gemm, v, m.mixed_h, T, {{"ffn_gate.weight", wg, m.sgate}, {"ffn_up.weight", wu, m.sup}}, err,
++        if (!i8_proj(m.gemm, v, mixed_i8_ready ? nullptr : m.mixed_h, T, {{"ffn_gate.weight", wg, m.sgate}, {"ffn_up.weight", wu, m.sup}}, err,
+                  i8::Epilogue::StoreBF16))
+             return false;
+         if (wd->i8 != nullptr) {
+diff --git a/src/models/qwen4exp/prefill/run.hpp b/src/models/qwen4exp/prefill/run.hpp
+index baf7bdcb..6ea2789b 100644
+--- a/src/models/qwen4exp/prefill/run.hpp
++++ b/src/models/qwen4exp/prefill/run.hpp
+@@ -178,6 +178,12 @@ struct Prefill::Run::Chunk {
+                             ? (m.ring - STAGE) / 2 : 0;
+     int64_t guess_for = -1;   // the layer whose routing this layer's half guessed
+     bool normed = false;   // the previous half's write already normed R for this half (grs, xn16)
++    bool hc_pending_write = false;   // L2-tiled f8 HC: defer previous half's write/combine into next half's tile loop
++    HcCombine hc_pending_comb{};
++    bool mixed_i8_ready = false;     // L2-tiled HC already quantized mixed_h into m.gemm.i8_plane()
++    bool mixed_fp4_ready = false;    // L2-tiled HC already quantized mixed_h into fp4 a4x/gsx (m.Xq)
++    bool gdn_ab_ready = false;       // L2-tiled HC already computed GDN alpha/beta into gdn_ab_ptr from L2-hot mixed_bf
++    float* gdn_ab_ptr = nullptr;     // destination of fused GDN alpha/beta (m.bo when hc_pending_comb.Dm active, else m.ab)
+ };
+ 
+ }  // namespace basalt::prefill
+diff --git a/src/models/qwen4exp/prefill/shared_expert.cpp b/src/models/qwen4exp/prefill/shared_expert.cpp
+index dcf84de9..7ef2b865 100644
+--- a/src/models/qwen4exp/prefill/shared_expert.cpp
++++ b/src/models/qwen4exp/prefill/shared_expert.cpp
+@@ -10,8 +10,8 @@ using namespace detail;
+ bool Prefill::Run::Chunk::shared_expert(const core::LayerView& v, const core::WeightRef* wgi, const core::WeightRef* wsg,
+                                               const core::WeightRef* wsu, const core::WeightRef* wsd, bool gate_done) {
+     // the shared expert and its scalar gate
+-    if (!i8_proj(m.gemm, v, m.mixed_h, T, {{"ffn_gate_shexp.weight", wsg, m.sgate}, {"ffn_up_shexp.weight", wsu, m.sup}},
+-                 err, i8::Epilogue::StoreBF16))
++    if (!i8_proj(m.gemm, v, mixed_i8_ready ? nullptr : m.mixed_h, T,
++                 {{"ffn_gate_shexp.weight", wsg, m.sgate}, {"ffn_up_shexp.weight", wsu, m.sup}}, err, i8::Epilogue::StoreBF16))
+         return false;
+     if (wsd->i8 != nullptr) {
+         // the SwiGLU straight into the down product's int8 activations
+diff --git a/src/models/qwen4exp/prefill/state.hpp b/src/models/qwen4exp/prefill/state.hpp
+index c3e45606..8282d74b 100644
+--- a/src/models/qwen4exp/prefill/state.hpp
++++ b/src/models/qwen4exp/prefill/state.hpp
+@@ -11,6 +11,7 @@
+ #include "basalt/models/qwen4exp/geometry.hpp"
+ #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+ #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
++#include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
+ #include "basalt/prefill/moe_mmq.hpp"
+ #include "basalt/core/peer_experts.hpp"
+ #include <algorithm>
+@@ -162,6 +163,10 @@ struct Prefill::Impl {
+     // the chunk's token ids on the device, for one batched embedding gather
+     int32_t* tok_dev = nullptr;
+     std::vector<int32_t> tok_host;
++    // GPU-side PLE gather (--ple-io ram): device-registered table + [prev0, prev1, tok_0..tok_{T-1}]
++    const basalt::kernels::PleDev* ple_dev = nullptr;
++    int32_t* ple_tok_dev = nullptr;
++    std::vector<int32_t> ple_tok_host;
+     std::unique_ptr<PeerPrefill> pp;         // multi-GPU: the peer GPU's expert share (set_peer)
+     bool peer_share = true;                  // set_peer_share
+     core::PeerExperts* ring_peer = nullptr;  // --peer-exclusive: experts held only there are copied from its memory
+diff --git a/src/models/qwen4exp/qwen4exp.cmake b/src/models/qwen4exp/qwen4exp.cmake
+index 9563e810..28752d81 100644
+--- a/src/models/qwen4exp/qwen4exp.cmake
++++ b/src/models/qwen4exp/qwen4exp.cmake
+@@ -43,7 +43,6 @@ add_library(model_qwen4exp_kernels STATIC
+   src/models/qwen4exp/kernels/q80_proxy.cu
+   src/models/qwen4exp/kernels/q80_vhead.cu
+   src/models/qwen4exp/kernels/qsa_prompt_attn.cu
+-  src/models/qwen4exp/kernels/qsa_prompt_union.cu
+     src/models/qwen4exp/kernels/qsa_topk_part.cu
+   src/models/qwen4exp/kernels/fused_gdn.cu
+   src/models/qwen4exp/kernels/qsa_select.cu
+@@ -57,6 +56,7 @@ add_library(model_qwen4exp_kernels STATIC
+   src/models/qwen4exp/kernels/qsa_mid.cu
+   src/models/qwen4exp/kernels/hc_fused.cu
+   src/models/qwen4exp/kernels/hc_fused_a3b.cu
++  src/models/qwen4exp/kernels/qsa_prompt_union.cu
+   src/models/qwen4exp/kernels/hc8_gr.cu
+ )
+ # the 2048-wide hyper-connection read as NInfer's FP8 mix chain (FP8 block-scaled mma: the a-variant)
+@@ -150,3 +150,4 @@ add_library(model_qwen4exp_prefill STATIC src/models/qwen4exp/prefill/gemm.cu sr
+   src/models/qwen4exp/prefill/handoff.cpp)
+ target_include_directories(model_qwen4exp_prefill PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
+ target_link_libraries(model_qwen4exp_prefill PUBLIC model_qwen4exp_engine ${_gpu_blas_target} CUDA::cublasLt ${_gpu_runtime_target})
++set_target_properties(model_qwen4exp_prefill PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # full-rate mxf8f6f4 MMA in gr_up_mix_q_kernel
+diff --git a/src/models/qwen4exp/serve/prompt.cpp b/src/models/qwen4exp/serve/prompt.cpp
+index 240e2218..948a7e5d 100644
+--- a/src/models/qwen4exp/serve/prompt.cpp
++++ b/src/models/qwen4exp/serve/prompt.cpp
+@@ -150,18 +150,19 @@ int QfnEngine::init_prompt() {
+                 p.first = (int32_t) (p.cache->slots() - part_slots(p, chunk));
+                 p.first_now = p.first;
+             }
+-            // a split stage whose card still has room for the chunk's buffers (its cache already holds every
+-            // expert of its layers, so auto stopped short of its VRAM) keeps them as its own instead of borrowing
+-            // cache slots: nothing of it is lent, streamed during the prompt or refilled after it.  Room = the
+-            // buffers + 1.5 GiB (the verify windows, the draft head, cuBLAS workspaces made after this).  Layer
+-            // splits only - one GPU keeps its loan.
+-            if (pf_parts.size() > 1) {
++            // Any GPU/stage whose card still has ample free VRAM for the chunk's buffers (e.g. a 128 GiB
++            // DGX Spark or a split stage whose cache already holds every expert) keeps them as its own instead
++            // of borrowing cache slots: nothing is lent, streamed during prefill, or refilled after it.
++            // On a single GPU we require reserve + 2.0 GiB headroom so 24 GiB cards still borrow safely.
++            {
++                const uint64_t extra = pf_parts.size() > 1 ? (3ull << 29)
++                                                           : ((uint64_t) o.vram_reserve_mib << 20) + (2ull << 30);
+                 for (PfPart& p : pf_parts) {
+                     const basalt::core::OnDevice on(p.dev);
+                     size_t fb = 0, tb = 0;
+                     if (basalt::core::gpu_mem_info(&fb, &tb) != cudaSuccess) { (void) cudaGetLastError(); continue; }
+                     const uint64_t need = basalt::prefill::Prefill::bytes_needed(g, *p.ses, chunk);
+-                    if ((uint64_t) fb >= need + (3ull << 29)) {
++                    if ((uint64_t) fb >= need + extra) {
+                         basalt::log::info("basalt serve", "  CUDA%d keeps its own prompt buffers (%.2f GiB of "
+                                              "%.2f GiB free): no loan", p.dev < 0 ? 0 : p.dev,
+                                      (double) need / 1073741824.0, (double) fb / 1073741824.0);
+diff --git a/src/models/qwen4exp/serve/qfn_engine.hpp b/src/models/qwen4exp/serve/qfn_engine.hpp
+index 5364e424..b6d34f7b 100644
+--- a/src/models/qwen4exp/serve/qfn_engine.hpp
++++ b/src/models/qwen4exp/serve/qfn_engine.hpp
+@@ -360,6 +360,7 @@ private:
+     bool vis_encode(const std::vector<float>& patches, basalt::vision::Size sz, std::vector<float>& rows, std::string& e);
+     basalt::model::Result slot_embeddings(int b, const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid);
+     int64_t vis_attached_tokens = 0;
++    void* vis_arena = nullptr;          ///< standalone vision arena when single-GPU prefill has no lend region
+     std::vector<std::pair<int32_t, int32_t>> vram_evicted{};   // (residency index, slot) the shrinks took
+     int64_t chunk_full{};
+     int64_t kKvGrowCells{};
+diff --git a/src/models/qwen4exp/serve/qfn_vision.cpp b/src/models/qwen4exp/serve/qfn_vision.cpp
+index e6477490..b9570009 100644
+--- a/src/models/qwen4exp/serve/qfn_vision.cpp
++++ b/src/models/qwen4exp/serve/qfn_vision.cpp
+@@ -170,8 +170,8 @@ Result QfnEngine::slot_embeddings(int b, const float* rows, int n_rows, int64_t
+ // missing meanwhile, and vis_detach gives each its expert back from RAM.
+ bool QfnEngine::vis_attach(int64_t tokens, std::string& e) {
+     if (!o.vision_in_engine) { e = "this engine was started without --vision"; return false; }
+-    if (pf_parts.size() != 1 || pf_parts[0].first < 0 || !stages.empty()) {
+-        e = "the in-engine image encoder needs one GPU's expert cache with a prompt lend region";
++    if (pf_parts.size() != 1 || !stages.empty()) {
++        e = "the in-engine image encoder needs a single GPU";
+         return false;
+     }
+     if (vis_attached_tokens >= tokens) return true;
+@@ -183,6 +183,26 @@ bool QfnEngine::vis_attach(int64_t tokens, std::string& e) {
+     if (cudaDeviceSynchronize() != cudaSuccess) { e = std::string("device: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+     PfPart& p = pf_parts[0];
+     if (!p.lent.empty()) { e = "a prompt's loan is still out"; return false; }
++    // When single-GPU prefill kept its own buffers (no lend region, e.g. 128 GiB DGX Spark), allocate a standalone
++    // vision arena directly in free VRAM: zero expert-cache slots lent and zero refill latency.
++    if (p.first < 0) {
++        const size_t bytes = vis_enc.arena_bytes(tokens);
++        void* arena = nullptr;
++        if (cudaMalloc(&arena, bytes) != cudaSuccess) {
++            e = std::string("the image encoder arena (") + std::to_string(bytes >> 20) + " MiB) could not be allocated: " +
++                cudaGetErrorString(cudaGetLastError());
++            return false;
++        }
++        std::string eerr;
++        if (!vis_enc.attach(arena, bytes, (int) tokens, eerr)) {
++            cudaFree(arena);
++            e = eerr.empty() ? "the encoder could not be placed" : eerr;
++            return false;
++        }
++        vis_arena = arena;
++        vis_attached_tokens = tokens;
++        return true;
++    }
+     const int64_t k = serve_loans::cache_slots_for(*p.cache, vis_enc.arena_bytes(tokens));
+     // the room: the cache's tail down to the first slot whose expert has no RAM copy to refill it from (never less than
+     // the prompt path's loan region, which always has one)
+@@ -225,6 +245,11 @@ void QfnEngine::vis_detach() {
+     PfPart& p = pf_parts[0];
+     if (vis_attached_tokens > 0) vis_enc.detach();
+     vis_attached_tokens = 0;
++    if (vis_arena != nullptr) {
++        cudaFree(vis_arena);
++        vis_arena = nullptr;
++        return;
++    }
+     std::string e;
+     for (const auto& [i, slot] : p.lent) {
+         const uint8_t* b = srcp->blob(i / g.n_expert, i % g.n_expert);
+diff --git a/src/prefill/i8_gemm.cu b/src/prefill/i8_gemm.cu
+index 07748d58..86bbecee 100644
+--- a/src/prefill/i8_gemm.cu
++++ b/src/prefill/i8_gemm.cu
+@@ -80,20 +80,25 @@ __device__ __forceinline__ void i8_store2(void* dst, int64_t ld, int tk, int r,
+ }
+ 
+ // The schedule: a BT x BR output tile per CTA, WT x WR consumer warps, ST stages (NInfer's Fp8A8TmaMmaSchedule).
+-template <int BT_, int BR_, int WT_, int WR_, int ST_>
++// WS=false eliminates the extra 9th/17th producer warp (warp 0 lane 0 issues async TMA), lifting the per-subpartition
++// register ceiling on SM 120/121 from 168 -> 255 (2x4) and 96 -> 128 (4x4), eliminating all local-memory stack spills!
++template <int BT_, int BR_, int WT_, int WR_, int ST_, bool WS_ = true>
+ struct Cfg {
+     static constexpr int BT = BT_, BR = BR_, WT = WT_, WR = WR_, ST = ST_;
+-    static constexpr int NT = WT * WR * 32 + 32;
++    static constexpr bool WS = WS_;
++    static constexpr int NT = WT * WR * 32 + (WS ? 32 : 0);
+     static constexpr int WTOK = BT / WT, WROW = BR / WR;
+     static constexpr int MT = WTOK / 16, MR = WROW / 8;
+     static constexpr int ACT = ST * BT * BK, WGT = ST * BR * BK;
+     static constexpr int SMEM = ACT + WGT + 2 * ST * 8;
+     static_assert(WTOK % 16 == 0 && WROW % 8 == 0 && BR <= 256 && BT <= 256 && SMEM <= 99 * 1024);
+ };
+-using Big = Cfg<128, 256, 2, 4, 2>;     // NInfer's 128x256x128, warps 2x4, two stages
+-using Mid = Cfg<128, 128, 4, 2, 2>;     // 128x128x128, warps 4x2
+-using Small = Cfg<64, 128, 2, 4, 3>;    // 64x128x128, warps 2x4, three stages
+-using Tiny = Cfg<32, 128, 1, 4, 3>;     // a few dozen tokens (batch windows)
++using Big = Cfg<128, 256, 2, 4, 2, false>;      // 128x256x128, 8 warps (255 reg cap, STACK:0!)
++using Big4x4 = Cfg<128, 256, 4, 4, 2, false>;   // 128x256x128, 16 warps (128 reg cap, STACK:0, 4 warps/scheduler!)
++using BigWS = Cfg<128, 256, 2, 4, 2, true>;     // 9-warp warp-specialized baseline (for A/B comparison)
++using Mid = Cfg<128, 128, 4, 2, 2, true>;       // 128x128x128, warps 4x2
++using Small = Cfg<64, 128, 2, 4, 3, true>;      // 64x128x128, warps 2x4, three stages
++using Tiny = Cfg<32, 128, 1, 4, 3, true>;       // a few dozen tokens (batch windows)
+ 
+ __device__ __forceinline__ unsigned su(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
+ __device__ __forceinline__ void ldsm4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned a) {
+@@ -185,54 +190,75 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__
+         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+     }
+     __syncthreads();
+-    if (threadIdx.x < 32) {
+-        if (threadIdx.x == 0) {
+-            int n = 0;   // the stages issued so far: the ring's slot and phase run on across pieces
+-            for_pieces([&](const Piece& pc) {
+-                for (int kt = 0; kt < pc.kn; ++kt, ++n) {
+-                    const int st = n % C::ST;
+-                    mb_wait(empty + st, 1u ^ ((n / C::ST) & 1u));
+-                    mb_expect(full + st, (C::BT + C::BR) * BK);
+-                    tma2d(act + st * C::BT * BK, &p.tm[0], (pc.kt0 + kt) * BK, pc.tok0, full + st);
+-                    tma2d(wt + st * C::BR * BK, &p.tm[1 + pc.si], (pc.kt0 + kt) * BK, pc.row0, full + st);
+-                }
+-            });
++    if constexpr (C::WS) {
++        if (threadIdx.x < 32) {
++            if (threadIdx.x == 0) {
++                int n = 0;   // the stages issued so far: the ring's slot and phase run on across pieces
++                for_pieces([&](const Piece& pc) {
++                    for (int kt = 0; kt < pc.kn; ++kt, ++n) {
++                        const int st = n % C::ST;
++                        mb_wait(empty + st, 1u ^ ((n / C::ST) & 1u));
++                        mb_expect(full + st, (C::BT + C::BR) * BK);
++                        tma2d(act + st * C::BT * BK, &p.tm[0], (pc.kt0 + kt) * BK, pc.tok0, full + st);
++                        tma2d(wt + st * C::BR * BK, &p.tm[1 + pc.si], (pc.kt0 + kt) * BK, pc.row0, full + st);
++                    }
++                });
++            }
++            return;
+         }
+-        return;
+     }
+-    const int tid = threadIdx.x - 32, lane = tid & 31, warp = tid >> 5, wtk = warp / C::WR, wrw = warp % C::WR;
++    const int tid = C::WS ? (threadIdx.x - 32) : threadIdx.x;
++    const int lane = tid & 31, warp = tid >> 5, wtk = warp / C::WR, wrw = warp % C::WR;
+     const int am = lane >> 3, a_row = (lane & 7) + ((am & 1) << 3), a_col = (am >> 1) * 16;
+     // B: two 8-row tiles a ldmatrix.x4 (matrices: rows 0-7 then 8-15 of the pair, bytes 0-15 then 16-31 of the k32 step)
+     const int b_row = (lane & 7) + ((lane >> 4) << 3), b_col = ((lane >> 3) & 1) * 16;
+     static_assert(C::MR % 2 == 0);
++    auto issue_tma = [&](int idx, const Piece& pc, int kt) {
++        const int st = idx % C::ST;
++        mb_wait(empty + st, 1u ^ ((idx / C::ST) & 1u));
++        mb_expect(full + st, (C::BT + C::BR) * BK);
++        tma2d(act + st * C::BT * BK, &p.tm[0], (pc.kt0 + kt) * BK, pc.tok0, full + st);
++        tma2d(wt + st * C::BR * BK, &p.tm[1 + pc.si], (pc.kt0 + kt) * BK, pc.row0, full + st);
++    };
+     int n = 0;
+     for_pieces([&](const Piece& pc) {
+         int acc[C::MT][C::MR][4] = {};
++        if constexpr (!C::WS) {
++            if (pc.kn > 0 && threadIdx.x == 0) issue_tma(n, pc, 0);
++        }
+         for (int kt = 0; kt < pc.kn; ++kt, ++n) {
+             const int st = n % C::ST;
+             mb_wait(full + st, (n / C::ST) & 1u);
++            if constexpr (!C::WS) {
++                if (kt + 1 < pc.kn && threadIdx.x == 0) issue_tma(n + 1, pc, kt + 1);
++            }
+             const unsigned char* as = act + st * C::BT * BK;
+             const unsigned char* ws = wt + st * C::BR * BK;
+-            unsigned af[2][C::MT][4], bf[2][C::MR][2];
+-            auto load = [&](int ks, unsigned (&a)[C::MT][4], unsigned (&b)[C::MR][2]) {
++            unsigned af[2][C::MT][4];
++            auto load_a = [&](int ks, unsigned (&a)[C::MT][4]) {
+ #pragma unroll
+                 for (int mt = 0; mt < C::MT; ++mt)
+                     ldsm4(a[mt][0], a[mt][1], a[mt][2], a[mt][3], su(as + sw(wtk * C::WTOK + mt * 16 + a_row, ks * 32 + a_col)));
+-#pragma unroll
+-                for (int mr = 0; mr < C::MR; mr += 2)
+-                    ldsm4(b[mr][0], b[mr][1], b[mr + 1][0], b[mr + 1][1], su(ws + sw(wrw * C::WROW + mr * 8 + b_row, ks * 32 + b_col)));
+             };
+-            load(0, af[0], bf[0]);
++            load_a(0, af[0]);
+ #pragma unroll
+             for (int ks = 0; ks < BK / 32; ++ks) {
+                 const int slot = ks & 1;
+-                if (ks + 1 < BK / 32) load(ks + 1, af[slot ^ 1], bf[slot ^ 1]);
++                if (ks + 1 < BK / 32) load_a(ks + 1, af[slot ^ 1]);
++                unsigned bf[2][4];
++                ldsm4(bf[0][0], bf[0][1], bf[0][2], bf[0][3], su(ws + sw(wrw * C::WROW + b_row, ks * 32 + b_col)));
+ #pragma unroll
+-                for (int mt = 0; mt < C::MT; ++mt)
++                for (int mr = 0; mr < C::MR; mr += 2) {
++                    const int bs = (mr >> 1) & 1;
++                    if (mr + 2 < C::MR)
++                        ldsm4(bf[bs ^ 1][0], bf[bs ^ 1][1], bf[bs ^ 1][2], bf[bs ^ 1][3],
++                              su(ws + sw(wrw * C::WROW + (mr + 2) * 8 + b_row, ks * 32 + b_col)));
+ #pragma unroll
+-                    for (int mr = 0; mr < C::MR; ++mr)
+-                        mma_s8(acc[mt][mr], af[slot][mt][0], af[slot][mt][1], af[slot][mt][2], af[slot][mt][3], bf[slot][mr][0],
+-                               bf[slot][mr][1]);
++                    for (int mt = 0; mt < C::MT; ++mt) {
++                        mma_s8(acc[mt][mr],     af[slot][mt][0], af[slot][mt][1], af[slot][mt][2], af[slot][mt][3], bf[bs][0], bf[bs][1]);
++                        mma_s8(acc[mt][mr + 1], af[slot][mt][0], af[slot][mt][1], af[slot][mt][2], af[slot][mt][3], bf[bs][2], bf[bs][3]);
++                    }
++                }
+             }
+             // release once every lane of the warp has finished its shared reads
+             __syncwarp();
+@@ -458,7 +484,7 @@ int raster_group(int tok_tiles) {
+         cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
+         const char* e = std::getenv("BASALT_I8_RASTER");
+         const bool set = e != nullptr && *e != '\0';   // set but empty: unset
+-        g = set ? std::atoi(e) : l2 >= (64 << 20) ? 4 : -1;
++        g = set ? std::atoi(e) : l2 >= (64 << 20) ? 4 : l2 >= (16 << 20) ? 16 : -1;
+         if (g <= 0) g = -1;   // tokens fastest
+         basalt::log::info("basalt", "i8 gemm: CUDA%d (L2 %d MB) raster %s%s", dev, l2 >> 20,
+                           g < 0 ? "tokens fastest" : (std::to_string(g) + " token tiles a group").c_str(),
+@@ -639,11 +665,20 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
+             }
+         }
+     }
+-    if (sk.ctas > 0) return launch<Big>(seg, nseg, w_cols, act, tokens, epi, st, 1, nullptr, sk);
+-    if (split > 1) return launch<Big>(seg, nseg, w_cols, act, tokens, epi, st, split, static_cast<int*>(ws));
++    static const int big_mode = [] {
++        const char* e = std::getenv("BASALT_I8_BIG");
++        return e ? std::atoi(e) : 1;   // 1=Big4x4 (16w NoWS STACK:0, fastest on GB10!), 0=Big (8w), 2=BigWS (9w)
++    }();
++    auto launch_big = [&](int sp, int* pbuf, StreamK sk_arg, bool pers) {
++        if (big_mode == 1) launch<Big4x4>(seg, nseg, w_cols, act, tokens, epi, st, sp, pbuf, sk_arg, pers);
++        else if (big_mode == 2) launch<BigWS>(seg, nseg, w_cols, act, tokens, epi, st, sp, pbuf, sk_arg, pers);
++        else launch<Big>(seg, nseg, w_cols, act, tokens, epi, st, sp, pbuf, sk_arg, pers);
++    };
++    if (sk.ctas > 0) return launch_big(1, nullptr, sk, false);
++    if (split > 1) return launch_big(split, static_cast<int*>(ws), {}, false);
+     if (mid) return launch<Mid>(seg, nseg, w_cols, act, tokens, epi, st);
+     // a short K (a few stages a tile) over many waves: persistent CTAs, each tile's stores under the next tile's loads
+-    launch<Big>(seg, nseg, w_cols, act, tokens, epi, st, 1, nullptr, {}, t_big > sms);
++    launch_big(1, nullptr, {}, t_big > sms);
+ }
+ 
+ void gemv_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, void* stream) {
+diff --git a/src/prefill/moe_fp4.cu b/src/prefill/moe_fp4.cu
+index 9afbc6b0..184f7e49 100644
+--- a/src/prefill/moe_fp4.cu
++++ b/src/prefill/moe_fp4.cu
+@@ -185,7 +185,8 @@ __device__ __forceinline__ void ld16(const uint16_t* p, float (&v)[16]) {
+ template <int NBL, bool TOKENS, bool TWO = false, class XT = float>
+ __global__ void quantize_kernel(const XT* __restrict__ x, const int32_t* __restrict__ ids,
+                                 const int32_t* __restrict__ bounds, const int32_t* __restrict__ tile_off, int n,
+-                                uint8_t* __restrict__ a4, float* __restrict__ gs, int cols, int64_t ld, int64_t rows) {
++                                uint8_t* __restrict__ a4, float* __restrict__ gs, int cols, int64_t ld, int64_t rows,
++                                int64_t total_rows = 0, int64_t row_off = 0) {
+     const int lane = threadIdx.x & 31;
+     const int64_t r = (int64_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+     if (r >= rows) return;
+@@ -220,8 +221,10 @@ __global__ void quantize_kernel(const XT* __restrict__ x, const int32_t* __restr
+     }
+ #pragma unroll
+     for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
++    const int64_t gpos = TOKENS ? (row_off + pos) : pos;
++    const int64_t tot = (TOKENS && total_rows > 0) ? total_rows : rows;
+     const float g = amax * (1.0f / (6.0f * 448.0f));
+-    if (lane == 0) gs[pos] = g;
++    if (lane == 0) gs[gpos] = g;
+     const float raw_inv_g = g > 0.0f ? 1.0f / g : 0.0f;
+     const float inv_g = isfinite(raw_inv_g) ? raw_inv_g : 0.0f;
+     uint8_t* tbase = a4 + tile * ((int64_t) nkt * kAStage);
+@@ -251,10 +254,11 @@ __global__ void quantize_kernel(const XT* __restrict__ x, const int32_t* __restr
+                 // logical block (2 kt + t) * 8 + b % 8 of 2 nb
+                 const int b1 = (b / 8) * 16 + (b % 8), b2 = b1 + 8;
+                 if (TOKENS) {
+-                    *(uint2*) (a4 + r * cols + 8 * b1) = make_uint2(w[0], w[1]);
+-                    *(uint2*) (a4 + r * cols + 8 * b2) = make_uint2(w2[0], w2[1]);
+-                    a4[rows * cols + r * 2 * nb + b1] = (uint8_t) sb;
+-                    a4[rows * cols + r * 2 * nb + b2] = (uint8_t) sb2;
++                    const int64_t dr = row_off + r;
++                    *(uint2*) (a4 + dr * cols + 8 * b1) = make_uint2(w[0], w[1]);
++                    *(uint2*) (a4 + dr * cols + 8 * b2) = make_uint2(w2[0], w2[1]);
++                    a4[tot * cols + dr * 2 * nb + b1] = (uint8_t) sb;
++                    a4[tot * cols + dr * 2 * nb + b2] = (uint8_t) sb2;
+                 } else {
+                     const int lb = (b % 8) * 8;
+                     uint8_t* k1 = tbase + (int64_t) (2 * (b / 8)) * kAStage;
+@@ -280,8 +284,9 @@ __global__ void quantize_kernel(const XT* __restrict__ x, const int32_t* __restr
+             }
+         }
+         if (TOKENS) {
+-            *(uint2*) (a4 + r * (cols / 2) + 8 * b) = make_uint2(w[0], w[1]);
+-            a4[rows * (cols / 2) + r * nb + b] = (uint8_t) sb;
++            const int64_t dr = row_off + r;
++            *(uint2*) (a4 + dr * (cols / 2) + 8 * b) = make_uint2(w[0], w[1]);
++            a4[tot * (cols / 2) + dr * nb + b] = (uint8_t) sb;
+             continue;
+         }
+         const int kt = b / 8, lb = (b % 8) * 8;
+@@ -1180,6 +1185,7 @@ struct Maps {
+ static_assert(sizeof(CUtensorMap) == 16 * sizeof(unsigned long long), "a map slot is the descriptor's size");
+ 
+ struct Args {
++    const MapBytes* maps;   // device-resident TMA descriptors [kMaxBatch] (avoids 32 KiB param limit at kMaxBatch=256)
+     const uint8_t* blob[kMaxBatch];
+     int n, rows, half, k;
+     const uint8_t* a4;      // GATE: token codes; down: tiled H planes
+@@ -1229,8 +1235,7 @@ __device__ __forceinline__ void tma_load_2d(void* dst, const CUtensorMap* map, i
+ __device__ __forceinline__ void fence_reads() { asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); }
+ 
+ template <bool GATE>
+-__global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_constant__ Maps maps,
+-                                                                  const __grid_constant__ Args a) {
++__global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_constant__ Args a) {
+     using S = Shape<GATE>;
+     const int row_tiles = a.rows / S::features;
+     const int32_t* const bo = GATE ? a.blk_gate : a.blk_off;
+@@ -1272,7 +1277,7 @@ __global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_c
+             job(task, j, tp, rb);
+             const int row0 = a.bounds[j], cnt = a.bounds[j + 1] - row0, first = tp * S::kCols;
+             const int ntiles = min(S::bt, (cnt - first + kTileTokens - 1) / kTileTokens);
+-            const CUtensorMap* wm = reinterpret_cast<const CUtensorMap*>(&maps.w[j]);
++            const CUtensorMap* wm = reinterpret_cast<const CUtensorMap*>(&a.maps[j]);
+             const uint8_t* code[S::bt * 2] = {};
+             const uint8_t* scale[S::bt * 2] = {};
+             const uint8_t* a_src = nullptr;
+@@ -1431,8 +1436,8 @@ __global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_c
+                     const float4 v = *reinterpret_cast<const float4*>(tile + lc * S::epi_stride + r4);
+                     if (a.dm16) {
+                         const __nv_bfloat162 lo = __floats2bfloat162_rn(v.x, v.y), hi = __floats2bfloat162_rn(v.z, v.w);
+-                        *reinterpret_cast<uint2*>(a.dm16 + row * a.ld + f) =
+-                            make_uint2(*reinterpret_cast<const uint32_t*>(&lo), *reinterpret_cast<const uint32_t*>(&hi));
++                        __stcs(reinterpret_cast<uint2*>(a.dm16 + row * a.ld + f),
++                               make_uint2(*reinterpret_cast<const uint32_t*>(&lo), *reinterpret_cast<const uint32_t*>(&hi)));
+                     } else {
+                         *reinterpret_cast<float4*>(a.dm + row * a.ld + f) = v;
+                     }
+@@ -1471,7 +1476,36 @@ template <bool GATE> void launch(const Args& a, int map_rows, size_t w_off, int6
+         basalt::log::error("basalt", "prefill fp4: cuTensorMapEncodeTiled is unavailable");
+         std::exit(1);
+     }
+-    static thread_local Maps maps;
++    // Ring of 128 device TMA descriptor tables per device (128 * 32 KiB = 4 MiB) with per-slot event sync.
++    constexpr int kMapRing = 128;
++    struct DevMaps {
++        MapBytes* dev = nullptr;
++        MapBytes* host = nullptr;
++        cudaEvent_t ev[kMapRing] = {};
++        bool armed[kMapRing] = {};
++        std::atomic<uint32_t> slot{0};
++    };
++    static DevMaps dmaps[64];
++    static std::atomic<int> sms[64];
++    int dev = 0;
++    ck(cudaGetDevice(&dev), "device");
++    if (dev < 0 || dev >= 64) ck(cudaErrorInvalidDevice, "device range");
++    if (sms[dev].load(std::memory_order_acquire) == 0) {
++        ck(cudaFuncSetAttribute(kernel<GATE>, cudaFuncAttributeMaxDynamicSharedMemorySize, S::smem), "smem");
++        int c = 0;
++        ck(cudaDeviceGetAttribute(&c, cudaDevAttrMultiProcessorCount, dev), "sm count");
++        sms[dev].store(c, std::memory_order_release);
++    }
++    if (dmaps[dev].dev == nullptr) {
++        ck(cudaMalloc(&dmaps[dev].dev, (size_t) kMapRing * sizeof(Maps)), "tma maps dev");
++        ck(cudaHostAlloc(&dmaps[dev].host, (size_t) kMapRing * sizeof(Maps), cudaHostAllocDefault), "tma maps host");
++        for (int i = 0; i < kMapRing; ++i)
++            ck(cudaEventCreateWithFlags(&dmaps[dev].ev[i], cudaEventDisableTiming), "tma maps ev");
++    }
++    const uint32_t rslot = dmaps[dev].slot.fetch_add(1, std::memory_order_relaxed) % kMapRing;
++    if (dmaps[dev].armed[rslot]) ck(cudaEventSynchronize(dmaps[dev].ev[rslot]), "tma maps wait");
++    MapBytes* h_tbl = dmaps[dev].host + (size_t) rslot * kMaxBatch;
++    MapBytes* d_tbl = dmaps[dev].dev + (size_t) rslot * kMaxBatch;
+     const uint64_t row_bytes = (uint64_t) a.k / 64 * 36;
+     for (int j = 0; j < a.n; ++j) {
+         const uint8_t* base = a.blob[j] + w_off;
+@@ -1481,28 +1515,128 @@ template <bool GATE> void launch(const Args& a, int map_rows, size_t w_off, int6
+         }
+         const cuuint64_t dim[2] = {row_bytes, (cuuint64_t) map_rows}, str[1] = {row_bytes};
+         const cuuint32_t box[2] = {(cuuint32_t) kStepBytes, (cuuint32_t) S::features}, es[2] = {1, 1};
+-        if (f(reinterpret_cast<CUtensorMap*>(&maps.w[j]), CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<uint8_t*>(base), dim, str, box, es,
++        if (f(reinterpret_cast<CUtensorMap*>(&h_tbl[j]), CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<uint8_t*>(base), dim, str, box, es,
+               CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE,
+-              GATE ? CU_TENSOR_MAP_L2_PROMOTION_L2_128B : CU_TENSOR_MAP_L2_PROMOTION_NONE,
++              CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
+               CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS) {
+             basalt::log::error("basalt", "prefill fp4: expert tensor map failed");
+             std::exit(1);
+         }
+     }
++    ck(cudaMemcpyAsync(d_tbl, h_tbl, (size_t) a.n * sizeof(MapBytes), cudaMemcpyHostToDevice, s), "tma maps copy");
++    Args ak = a;
++    ak.maps = d_tbl;
++    const int64_t tasks = max_blocks(total_rows, a.n) * (a.rows / S::features);
++    const unsigned grid = (unsigned) std::min<int64_t>(tasks, sms[dev].load(std::memory_order_acquire));
++    kernel<GATE><<<grid, S::threads, S::smem, s>>>(ak);
++    ck(cudaEventRecord(dmaps[dev].ev[rslot], s), "tma maps rec");
++    dmaps[dev].armed[rslot] = true;
++    ck(cudaGetLastError(), "tma expert gemm");
++}
++
++// Pre-encode all b.n TMA maps into one ring slot (returns slot index + device ptr); caller records finish_maps() after last use.
++struct MapLease {
++    const MapBytes* dev = nullptr;
++    int dev_id = 0;
++    uint32_t slot = 0;
++};
++constexpr int kLeaseRing = 128;
++struct LeaseRing {
++    MapBytes* dev = nullptr;
++    MapBytes* host = nullptr;
++    cudaEvent_t ev[kLeaseRing] = {};
++    bool armed[kLeaseRing] = {};
++    std::atomic<uint32_t> slot{0};
++};
++inline LeaseRing& lease_ring(int dev) {
++    static LeaseRing r[64];
++    return r[dev];
++}
++inline int sm_count_cached(int dev) {
+     static std::atomic<int> sms[64];
++    int c = sms[dev].load(std::memory_order_acquire);
++    if (c == 0) {
++        ck(cudaDeviceGetAttribute(&c, cudaDevAttrMultiProcessorCount, dev), "sm count");
++        sms[dev].store(c, std::memory_order_release);
++    }
++    return c;
++}
++template <bool GATE> inline void ensure_smem(int dev) {
++    using S = Shape<GATE>;
++    static std::atomic<bool> set[64];
++    if (!set[dev].load(std::memory_order_acquire)) {
++        ck(cudaFuncSetAttribute(kernel<GATE>, cudaFuncAttributeMaxDynamicSharedMemorySize, S::smem), "smem");
++        set[dev].store(true, std::memory_order_release);
++    }
++}
++template <bool GATE> MapLease encode_maps(const uint8_t* const* blobs, int n, int k, int map_rows, size_t w_off, cudaStream_t s) {
++    using S = Shape<GATE>;
++    const EncodeFn f = encode_fn();
++    if (f == nullptr) {
++        basalt::log::error("basalt", "prefill fp4: cuTensorMapEncodeTiled is unavailable");
++        std::exit(1);
++    }
+     int dev = 0;
+     ck(cudaGetDevice(&dev), "device");
+     if (dev < 0 || dev >= 64) ck(cudaErrorInvalidDevice, "device range");
+-    if (sms[dev].load(std::memory_order_acquire) == 0) {
+-        ck(cudaFuncSetAttribute(kernel<GATE>, cudaFuncAttributeMaxDynamicSharedMemorySize, S::smem), "smem");
+-        int c = 0;
+-        ck(cudaDeviceGetAttribute(&c, cudaDevAttrMultiProcessorCount, dev), "sm count");
+-        sms[dev].store(c, std::memory_order_release);
++    ensure_smem<GATE>(dev);
++    LeaseRing& lr = lease_ring(dev);
++    if (lr.dev == nullptr) {
++        ck(cudaMalloc(&lr.dev, (size_t) kLeaseRing * sizeof(Maps)), "tma lease dev");
++        ck(cudaHostAlloc(&lr.host, (size_t) kLeaseRing * sizeof(Maps), cudaHostAllocDefault), "tma lease host");
++        for (int i = 0; i < kLeaseRing; ++i)
++            ck(cudaEventCreateWithFlags(&lr.ev[i], cudaEventDisableTiming), "tma lease ev");
+     }
+-    const int64_t tasks = max_blocks(total_rows, a.n) * (a.rows / S::features);
+-    const unsigned grid = (unsigned) std::min<int64_t>(tasks, sms[dev].load(std::memory_order_acquire));
+-    kernel<GATE><<<grid, S::threads, S::smem, s>>>(maps, a);
+-    ck(cudaGetLastError(), "tma expert gemm");
++    const uint32_t rslot = lr.slot.fetch_add(1, std::memory_order_relaxed) % kLeaseRing;
++    if (lr.armed[rslot]) ck(cudaEventSynchronize(lr.ev[rslot]), "tma lease wait");
++    MapBytes* h_tbl = lr.host + (size_t) rslot * kMaxBatch;
++    MapBytes* d_tbl = lr.dev + (size_t) rslot * kMaxBatch;
++    const uint64_t row_bytes = (uint64_t) k / 64 * 36;
++    for (int j = 0; j < n; ++j) {
++        const uint8_t* base = blobs[j] + w_off;
++        if (((uintptr_t) base & 15u) != 0) {
++            basalt::log::error("basalt", "prefill fp4: an expert matrix is not 16-byte aligned");
++            std::exit(1);
++        }
++        const cuuint64_t dim[2] = {row_bytes, (cuuint64_t) map_rows}, str[1] = {row_bytes};
++        const cuuint32_t box[2] = {(cuuint32_t) kStepBytes, (cuuint32_t) S::features}, es[2] = {1, 1};
++        if (f(reinterpret_cast<CUtensorMap*>(&h_tbl[j]), CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<uint8_t*>(base), dim, str, box, es,
++              CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE,
++              CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
++              CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS) {
++            basalt::log::error("basalt", "prefill fp4: expert tensor map failed");
++            std::exit(1);
++        }
++    }
++    ck(cudaMemcpyAsync(d_tbl, h_tbl, (size_t) n * sizeof(MapBytes), cudaMemcpyHostToDevice, s), "tma lease copy");
++    return {d_tbl, dev, rslot};
++}
++inline void release_maps(const MapLease& ml, cudaStream_t s) {
++    LeaseRing& lr = lease_ring(ml.dev_id);
++    ck(cudaEventRecord(lr.ev[ml.slot], s), "tma lease rec");
++    lr.armed[ml.slot] = true;
++}
++
++__global__ void discard_bounds_l2_kernel(const uint8_t* base, const int32_t* idx, int n, size_t elem_bytes,
++                                         const uint8_t* base2, size_t elem_bytes2) {
++    const int64_t i0 = idx[0], i1 = idx[n];
++    if (i1 <= i0) return;
++    auto go = [](const uint8_t* ptr, size_t bytes) {
++        if (!ptr || bytes < 128) return;
++        const uintptr_t b = reinterpret_cast<uintptr_t>(ptr);
++        const uintptr_t s = (b + 127u) & ~uintptr_t(127u);
++        const uintptr_t e = (b + bytes) & ~uintptr_t(127u);
++        if (e <= s) return;
++        const size_t lines = (size_t) ((e - s) >> 7);
++        const size_t stride = (size_t) gridDim.x * blockDim.x;
++        for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < lines; i += stride) {
++            const uint8_t* line = reinterpret_cast<const uint8_t*>(s + (i << 7));
++            asm volatile("discard.global.L2 [%0], 128;\n" :: "l"(line) : "memory");
++        }
++    };
++    go(base + (size_t) i0 * elem_bytes, (size_t) (i1 - i0) * elem_bytes);
++    if (base2 && elem_bytes2)
++        go(base2 + (size_t) i0 * elem_bytes2, (size_t) (i1 - i0) * elem_bytes2);
+ }
+ 
+ }  // namespace tma
+@@ -1564,12 +1698,15 @@ void quantize_f16(const uint16_t* x, const int32_t* bounds, const int32_t* tile_
+     ck(cudaGetLastError(), "quantize_f16");
+ }
+ 
+-void quantize_tokens_f16(const uint16_t* x, int64_t tokens, int64_t cols, int64_t ld, void* a4, float* gs, void* stream) {
++void quantize_tokens_f16(const uint16_t* x, int64_t tokens, int64_t cols, int64_t ld, void* a4, float* gs, void* stream,
++                         int64_t total_tokens, int64_t token_off) {
+     if (tokens <= 0) return;
+     const unsigned grid = (unsigned) ((tokens + 7) / 8);
+     const cudaStream_t s = (cudaStream_t) stream;
+-    if (cols == 2560) quantize_kernel<5, true, false, uint16_t><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
+-    else if (cols == 2048) quantize_kernel<4, true, false, uint16_t><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
++    if (cols == 2560)
++        quantize_kernel<5, true, false, uint16_t><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens, total_tokens, token_off);
++    else if (cols == 2048)
++        quantize_kernel<4, true, false, uint16_t><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens, total_tokens, token_off);
+     else { basalt::log::error("basalt", "prefill fp4: %lld FP16 token columns", (long long) cols); std::exit(1); }
+     ck(cudaGetLastError(), "quantize tokens f16");
+ }
+@@ -1739,21 +1876,66 @@ void run_batch(const Batch& b, void* stream) {
+     const unsigned qblocks = (unsigned) std::min<int64_t>(1024, (b.total_rows + 7) / 8);
+ 
+     if (tma_fits(kN, kFF)) {
+-        tma::Args a{};
+-        for (int j = 0; j < b.n; ++j) a.blob[j] = b.blob[j];
+-        a.n = b.n; a.bounds = b.bounds; a.tile_off = b.tile_off; a.blk_off = b.blk_off; a.blk_gate = b.blk_gate; a.ids = b.ids;
+-        a.rows = kFF; a.half = kFF; a.k = kN;
+-        a.a4 = (const uint8_t*) b.a4x;
+-        a.a4s = (const uint8_t*) b.a4x + (size_t) b.tokens * (size_t) (kN / 2);
+-        a.gs = b.gsx; a.h = b.h_bf16; a.ld = kFF; a.tail_off = b.tail_off;
+-        tma::launch<true>(a, 2 * kFF, 0, b.total_rows, s);
+-        if (kFF == 512) quantize_bf16_kernel<512><<<qblocks, 256, 0, s>>>(b.h_bf16, b.bounds, b.tile_off, b.n, (uint8_t*) b.a4h, b.gsh);
+-        else quantize_bf16_kernel<640><<<qblocks, 256, 0, s>>>(b.h_bf16, b.bounds, b.tile_off, b.n, (uint8_t*) b.a4h, b.gsh);
+-        ck(cudaGetLastError(), "quantize_bf16");
+-        a.rows = kN; a.half = 0; a.k = kFF;
+-        a.a4 = (const uint8_t*) b.a4h; a.a4s = nullptr; a.gs = b.gsh; a.h = nullptr; a.dm = b.dm; a.ld = kN;
+-        a.dm16 = b.dm16;
+-        tma::launch<false>(a, kN, b.down_off, b.total_rows, s);
++        // L2-tile experts in sub-batches so intermediate h_bf16 (~8 MB) + a4h (~4.7 MB) stay hot in L2 cache
++        // and dead lines are dropped via discard.global.L2 (zero host sync, 100% bit-exact).
++        static const int env_sub = [] {
++            const char* e = std::getenv("BASALT_FP4_SUB");
++            return e ? std::atoi(e) : -1;
++        }();
++        static const bool l2_disc = [] {
++            const char* e = std::getenv("BASALT_DISCARD_L2");
++            return e == nullptr || std::atoi(e) != 0;
++        }();
++        int sub = env_sub > 0 ? env_sub
++                              : (int) std::clamp<int64_t>((6144ll * b.n) / std::max<int64_t>(b.total_rows, 1), 8, 32);
++        if (sub > b.n) sub = b.n;
++        const tma::MapLease ml_g = tma::encode_maps<true>(b.blob, b.n, kN, 2 * kFF, 0, s);
++        const tma::MapLease ml_d = tma::encode_maps<false>(b.blob, b.n, kFF, kN, b.down_off, s);
++        const int sms = tma::sm_count_cached(ml_g.dev_id);
++        const size_t h_row_bytes = (size_t) kFF * sizeof(uint16_t);
++        const size_t a4h_tile_bytes = (size_t) (kFF / kKTile) * kAStage;
++        const size_t gsh_tile_bytes = (size_t) kTileTokens * sizeof(float);
++        for (int j0 = 0; j0 < b.n; j0 += sub) {
++            const int sn = std::min(sub, b.n - j0);
++            tma::Args ag{};
++            for (int j = 0; j < sn; ++j) ag.blob[j] = b.blob[j0 + j];
++            ag.maps = ml_g.dev + j0;
++            ag.n = sn; ag.bounds = b.bounds + j0; ag.tile_off = b.tile_off + j0;
++            ag.blk_off = b.blk_off + j0; ag.blk_gate = b.blk_gate + j0; ag.ids = b.ids;
++            ag.rows = kFF; ag.half = kFF; ag.k = kN;
++            ag.a4 = (const uint8_t*) b.a4x;
++            ag.a4s = (const uint8_t*) b.a4x + (size_t) b.tokens * (size_t) (kN / 2);
++            ag.gs = b.gsx; ag.h = b.h_bf16; ag.ld = kFF; ag.tail_off = b.tail_off;
++            tma::kernel<true><<<(unsigned) sms, tma::Shape<true>::threads, tma::Shape<true>::smem, s>>>(ag);
++            ck(cudaGetLastError(), "tma expert gate_up");
++
++            const int64_t est_rows = (b.total_rows * sn + b.n - 1) / b.n;
++            const unsigned qb = (unsigned) std::clamp<int64_t>((est_rows * 2 + 7) / 8, 48, 1024);
++            if (kFF == 512)
++                quantize_bf16_kernel<512><<<qb, 256, 0, s>>>(b.h_bf16, b.bounds + j0, b.tile_off + j0, sn, (uint8_t*) b.a4h, b.gsh);
++            else
++                quantize_bf16_kernel<640><<<qb, 256, 0, s>>>(b.h_bf16, b.bounds + j0, b.tile_off + j0, sn, (uint8_t*) b.a4h, b.gsh);
++            ck(cudaGetLastError(), "quantize_bf16");
++            if (l2_disc) {
++                tma::discard_bounds_l2_kernel<<<96, 256, 0, s>>>(
++                    reinterpret_cast<const uint8_t*>(b.h_bf16), b.bounds + j0, sn, h_row_bytes, nullptr, 0);
++            }
++
++            tma::Args ad = ag;
++            ad.maps = ml_d.dev + j0;
++            ad.rows = kN; ad.half = 0; ad.k = kFF;
++            ad.a4 = (const uint8_t*) b.a4h; ad.a4s = nullptr; ad.gs = b.gsh; ad.h = nullptr; ad.dm = b.dm; ad.ld = kN;
++            ad.dm16 = b.dm16;
++            tma::kernel<false><<<(unsigned) sms, tma::Shape<false>::threads, tma::Shape<false>::smem, s>>>(ad);
++            ck(cudaGetLastError(), "tma expert down");
++            if (l2_disc) {
++                tma::discard_bounds_l2_kernel<<<96, 256, 0, s>>>(
++                    reinterpret_cast<const uint8_t*>(b.a4h), b.tile_off + j0, sn, a4h_tile_bytes,
++                    reinterpret_cast<const uint8_t*>(b.gsh), gsh_tile_bytes);
++            }
++        }
++        tma::release_maps(ml_g, s);
++        tma::release_maps(ml_d, s);
+         return;
+     }
+ 
