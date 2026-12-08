@@ -1,5 +1,9 @@
 # Qwen4-35B-A3B on 4× NVIDIA DGX Spark (DP=4, Switchless 400G ConnectX-7)
 
+<p align="center">
+  <img src="assets/qwen4-4x-spark-retina-card.png" alt="Qwen4-35B-A3B on 4x NVIDIA DGX Spark (DP=4) — 86.27/100 OpenLLMs Intelligence Index v1, 1x-Latency Parallel Best-of-3, 256 streams, 2,094.9+ tok/s" width="100%" />
+</p>
+
 > **OpenLLMs Intelligence Index v1 (`1,108` items): `85.59 / 100` pure `d=1` (`0` empty / `0` truncated / `0` leaks on Zero-4-Bit Official `BF16-HC + Q8_0-All`), `85.48`–`86.02 / 100` on `259.5 tok/s` `GPTQ-NVFP4 + Q8_0 PLE`, and `86.27 / 100` with 1×-latency Parallel Best-of-3 across Sparks (`97.56%` HumanEval, `96.67%` AIME 25+26, `88.50%` MMLU-Pro, `83.98%` BFCL v3, `70.00%` APPS, `5/5` `tool_audit` incl. Anthropic `/v1/messages`) — plus `102 / 102` programmatic intelligence, `1M` lossless FP16 KV per Spark (`14.9M` cells, `+0 MiB` swap), up to `256` concurrent streams (`2,094.9+ tok/s`), and zero-downtime rolling Dreaming across 4× NVIDIA DGX Sparks (`512 GB`, `1,092 GB/s`).**
 
 - **OpenLLMs Intelligence Index v1 (`1,108` items, `effort=xhigh`, `--reasoning-budget-tokens 65536 --answer-room 4096`) & `5 / 5` `tool_audit.py`:**
