@@ -248,6 +248,52 @@ index 53172403..965e4169 100644
              if (c02 < hi_max) {
                  fetch(c02, hi_max);
                  staged = true;
+diff --git a/src/kernels/cuda/iq_kernels.cu b/src/kernels/cuda/iq_kernels.cu
+index 3cc4799a..93a3e142 100644
+--- a/src/kernels/cuda/iq_kernels.cu
++++ b/src/kernels/cuda/iq_kernels.cu
+@@ -3312,6 +3312,17 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
+             return;
+         }
+     }
++    if constexpr (TG == 8) {   // Q8_0 n_embd 2048 (64 blocks * 4 calls = 256): unrolled row + PDL launch dependents
++        if (!g_old_kernels && L.n_embd == 2048) {
++            if (rows2 && L.n_ff % 2 == 0) {
++                const dim3 g2((unsigned) ((L.n_ff + GU_ROWS - 1) / GU_ROWS), grid.y);
++                native_gu_rows2_kernel<8, 256><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
++                return;
++            }
++            native_gu_multi_kernel<8, false, 256><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
++            return;
++        }
++    }
+     if constexpr (TG == 39) {   // MXFP4 n_embd 2048 (64 blocks * 2 calls = 128): unrolled row + PDL launch dependents
+         if (!g_old_kernels && L.n_embd == 2048) {
+             native_gu_multi_kernel<39, false, 128><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+@@ -3344,7 +3355,8 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
+ template<int TD>
+ bool down_sub8(const NativeExpertLayout& L) {
+     if constexpr (TD == 40) return L.n_ff == 1152 || L.n_ff == 512;
+-    else if constexpr (TD == 8 || TD == 46) return L.n_ff == 1152 && L.n_embd == 2304;   // Q8_0 at 1152 x 2304: 144 calls
++    else if constexpr (TD == 8) return (L.n_ff == 1152 && L.n_embd == 2304) || L.n_ff == 512;   // Q8_0: 144 (1152) or 64 (512) calls
++    else if constexpr (TD == 46) return L.n_ff == 1152 && L.n_embd == 2304;   // MXFP8 at 1152 x 2304: 144 calls
+     else if constexpr (kDown40<TD> || TD == 42) return false;
+     else return L.n_ff % Fmt<TD>::qk == 0 && (L.n_ff / Fmt<TD>::qk) * Fmt<TD>::ipb == kDownSub8Calls;
+ }
+@@ -3364,6 +3376,13 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
+                 return;
+             }
+         }
++        if constexpr (TD == 8) {
++            if (L.n_ff == 512) {   // 64 calls a row (16 q8_0 blocks * 4 calls)
++                if (dep) launch_dependent(native_down_sub8_kernel<8, true, 64>, g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
++                else native_down_sub8_kernel<8, false, 64><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
++                return;
++            }
++        }
+         if (dep) launch_dependent(native_down_sub8_kernel<TD, true>, g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+         else native_down_sub8_kernel<TD><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+     }
 diff --git a/src/kernels/cuda/moe_tile.cu b/src/kernels/cuda/moe_tile.cu
 index 7c0541f1..c452df98 100644
 --- a/src/kernels/cuda/moe_tile.cu
@@ -3419,3 +3465,100 @@ index 9afbc6b0..184f7e49 100644
          return;
      }
  
+diff --git a/tools/convert/checkpoint.py b/tools/convert/checkpoint.py
+index 26dd2fb3..64511ee9 100644
+--- a/tools/convert/checkpoint.py
++++ b/tools/convert/checkpoint.py
+@@ -214,8 +214,16 @@ def _expert_job(args):
+     weights = args[2] if len(args) > 2 else None      # per expert (gate/up, down) column weights
+     corr = args[3] if len(args) > 3 else None         # the layer's (gate/up, down) input correlation matrices
+     down_h = args[4] if len(args) > 4 else None       # per expert, its own down input second moment
++    q8_0_mode = args[5] if len(args) > 5 else False
+     out = []
+     for e in range(n):
++        if q8_0_mode:
++            for r, ent in enumerate(entries[e]):
++                x = _source_matrix(ent)
++                if isinstance(x, str):
++                    return x
++                out.append(S.q8_0(x))
++            continue
+         parts, tail = [], []
+         for r, ent in enumerate(entries[e]):
+             if ent[0] in ("bf16", "fp8b"):     # a BF16 or block-FP8 matrix, quantized here
+@@ -308,14 +316,22 @@ class CheckpointExperts:
+ 
+     ROLES = ("gate_proj", "up_proj", "down_proj")
+ 
+-    def __init__(self, ck: Checkpoint, stats: str | None = None, device: str = "cpu", batch: int = 32):
++    def __init__(self, ck: Checkpoint, stats: str | None = None, device: str = "cpu", batch: int = 32,
++                 experts_q8_0: bool = False):
+         tc = ck.text
+         self.ck = ck
++        self.experts_q8_0 = bool(experts_q8_0)
+         self.n_layers, self.n_expert = int(tc["num_hidden_layers"]), int(tc["num_experts"])
+         h, ff = int(tc["hidden_size"]), int(tc["moe_intermediate_size"])
+         shapes = {"gate_proj": (ff, h), "up_proj": (ff, h), "down_proj": (h, ff)}
+-        self.blob = 2 * ff * S.nvfp4_row_bytes(h) + h * S.nvfp4_row_bytes(ff) + S.NVFP4_TAIL
+-        self.gu_type = self.d_type = NVFP4
++        if self.experts_q8_0:
++            if h % 32 or ff % 32:
++                raise S.ConvertError(f"Q8_0 experts require multiples of 32 (got hidden={h}, ff={ff})")
++            self.blob = 2 * ff * (h // 32 * 34) + h * (ff // 32 * 34)
++            self.gu_type = self.d_type = TYPE_ID["Q8_0"]
++        else:
++            self.blob = 2 * ff * S.nvfp4_row_bytes(h) + h * S.nvfp4_row_bytes(ff) + S.NVFP4_TAIL
++            self.gu_type = self.d_type = NVFP4
+         known = {f"{r}.{k}" for r in self.ROLES for k in ("weight", "weight_scale", "weight_scale_2", "input_scale",
+                                                           "weight_scale" + CSF_FIXED, "weight_scale" + CSF_EXC,
+                                                           "weight_scale_inv")}
+@@ -431,6 +447,8 @@ class CheckpointExperts:
+ 
+     def repack_text(self) -> str:
+         """How a BF16 or FP8 checkpoint's experts were rounded, for meta.checkpoint.experts.repack."""
++        if self.experts_q8_0:
++            return "dequantized from official checkpoint and quantized to Q8_0 (blocks of 32, fp16 d = amax / 127)"
+         st = self.stats
+         rule = "per 16 the UE4M3 scale of least squared error among half to four times amax / 6, nearest E2M1"
+         if st is not None and st[2] is not None:
+@@ -451,6 +469,9 @@ class CheckpointExperts:
+         for l in range(self.n_layers):
+             for s in range(0, self.n_expert, group):
+                 n = min(group, self.n_expert - s)
++                if self.experts_q8_0:
++                    yield self.entries[l][s:s + n], n, None, None, None, True
++                    continue
+                 if self.stats is None:
+                     yield self.entries[l][s:s + n], n
+                     continue
+diff --git a/tools/convert/convert.py b/tools/convert/convert.py
+index a97dd195..d2cd2ec6 100644
+--- a/tools/convert/convert.py
++++ b/tools/convert/convert.py
+@@ -1059,7 +1059,7 @@ def from_checkpoint(a) -> None:
+         is_dense = ck.text.get("model_type") in Q4.DENSE_TYPES      # the dense architecture: a gated MLP, no routed experts
+         if is_dense and base is not None:
+             die("a dense qwen4 checkpoint takes no BASE: it has no drafter or vision sections to copy")
+-        experts = None if is_dense else C.CheckpointExperts(ck, a.expert_stats, a.expert_device, a.expert_batch)
++        experts = None if is_dense else C.CheckpointExperts(ck, a.expert_stats, a.expert_device, a.expert_batch, experts_q8_0=a.experts_q8_0)
+         dense_src = C.CheckpointDense(ck, q6k)
+         dense_i8 = C.DenseInt8(dense_src, a.dense_i8_scale) if a.dense_i8 else None
+         # --dense-i8 only: the int8 copy is the only one; the projections it stands in for leave gguf
+@@ -1522,6 +1522,8 @@ def main():
+     ap.add_argument("--verify", metavar="PACK.basalt", help="read PACK back against its source --gguf and report; writes nothing")
+     ap.add_argument("--dspark", metavar="FILE", help="deepseek41: the DSpark drafter GGUF, stored whole as dspark/gguf")
+     ap.add_argument("--dfly", metavar="FILE", help="hy4flash: the DFly2 drafter's safetensors (model.dfly_layers.*), stored whole as dfly")
++    ap.add_argument("--experts-q8-0", action="store_true",
++                    help="qwen4 --checkpoint: quantize routed experts to Q8_0 (blocks of 32) instead of NVFP4")
+     ap.add_argument("--experts-mxfp8", metavar="LAYERS",
+                     help="gemma4: the layers (e.g. 0,5,10-12) whose routed experts are MXFP8; the others are NVFP4")
+     ap.add_argument("--nvfp4", action="store_true",
+@@ -1709,7 +1711,7 @@ def main():
+                                and (a.sections_from or checkpoint_model_type(Path(a.checkpoint)) in Q4.TEXT_TYPES)):
+         ap.error("--dense-i8 goes with a qwen4 --checkpoint")
+     if a.checkpoint:
+-        if a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.draft_vocab or a.dense_q8_0 or a.stream_shards \
++        if a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.draft_vocab or a.stream_shards \
+                 or a.dry_run:
+             ap.error("--checkpoint without --sections-from takes only --out, --name, --drafter, --dflash2, --head, "
+                      "--experts-mxfp8, --mlp-nvfp4, --workers and --force")

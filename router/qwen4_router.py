@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import ast
 import builtins
+import concurrent.futures
 import hashlib
 import http.client
 import json
@@ -29,14 +30,40 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 BASE_MODEL_NAME = os.environ.get("QWEN4_MODEL_ALIAS", "qwen4-35b-a3b")
 LOOP_MODEL_NAME = f"{BASE_MODEL_NAME}-loop"
+LOOP_T2_MODEL_NAME = f"{BASE_MODEL_NAME}-loop-t2"
+LOOP_T3_MODEL_NAME = f"{BASE_MODEL_NAME}-loop-t3"
+AUTO_MODEL_NAME = f"{BASE_MODEL_NAME}-auto"
+BEST3_MODEL_NAME = f"{BASE_MODEL_NAME}-best3"
 MAX_MODEL_NAME = f"{BASE_MODEL_NAME}-max"
 BACKEND_MODEL_NAME = os.environ.get("QWEN4_BACKEND_MODEL", "Qwen4-35B-A3B-NVFP4-Q8PLE-Spark")
+BACKEND_HTTP_TIMEOUT = float(os.environ.get("QWEN4_BACKEND_TIMEOUT", "3600"))
+
+HARD_REASONING_RE = re.compile(
+    r"\b(dynamic programming|segment tree|fenwick|bitmask|shortest path|dijkstra|bellman|topological|"
+    r"bipartite|max flow|min cut|suffix array|aho-corasick|tarjan|modulo 10\^9|1000000007|998244353|"
+    r"time limit|stdin|stdout|competitive programming|olympiad|aime|prove that|find the number of ways|"
+    r"\\boxed)\b",
+    re.IGNORECASE,
+)
+
+BEST_OF_N_SYSTEM = (
+    "You are a precision consensus verifier synthesizing multiple independent candidate solutions "
+    "to the user's request. Compare all candidates carefully:\n"
+    "1. For code: verify every referenced symbol/module has an explicit import, check tricky edge cases "
+    "(empty/None inputs, ties, integer overflow, nested quotes/escapes, exact types and I/O format), "
+    "pick or repair the bug-free algorithm, and output ONLY the clean final code/answer.\n"
+    "2. For math/logic/MCQ: verify every algebraic step and arithmetic calculation from scratch; "
+    "choose or fix the mathematically rigorous answer.\n"
+    "3. Output ONLY the final verified answer directly fulfilling the user's original prompt — "
+    "do NOT mention candidates, voting, or verification commentary."
+)
 
 # System-level recurrent verification rubric for opt-in d=2 looping.
 # Designed to preserve exact requested format while catching edge-case bugs,
@@ -340,9 +367,102 @@ def is_max_iq_requested(payload: dict[str, Any], headers: Any) -> bool:
     return model.endswith("-max") or model == MAX_MODEL_NAME
 
 
+def is_auto_requested(payload: dict[str, Any]) -> bool:
+    model = str(payload.get("model", ""))
+    return model.endswith("-auto") or model == AUTO_MODEL_NAME
+
+
+def requested_neural_loop_tier(payload: dict[str, Any], headers: Any) -> int:
+    """Return 2 or 3 if explicit neural loop alias (`-loop-t2` / `-loop-t3`) or header is requested, else 0."""
+    model = str(payload.get("model", ""))
+    if model.endswith("-loop-t3") or model == LOOP_T3_MODEL_NAME:
+        return 3
+    if model.endswith("-loop-t2") or model == LOOP_T2_MODEL_NAME:
+        return 2
+    if headers is not None:
+        h = headers.get("X-Qwen4-Neural-Loop") or headers.get("x-qwen4-neural-loop")
+        if h in ("2", "3"):
+            return int(h)
+    return 0
+
+
+def requested_best_of_n(payload: dict[str, Any], headers: Any) -> int:
+    """Return N in 2..4 if parallel Best-of-N consensus is requested, else 1."""
+    model = str(payload.get("model", ""))
+    hdr_val = None
+    if headers is not None:
+        hdr_val = headers.get("X-Qwen4-Best-Of-N") or headers.get("x-qwen4-best-of-n")
+    raw = payload.get("best_of_n", hdr_val)
+    if raw is not None:
+        try:
+            n = int(raw)
+            return max(1, min(n, 4))
+        except (TypeError, ValueError):
+            pass
+    if model.endswith("-best3") or model == BEST3_MODEL_NAME:
+        return 3
+    return 1
+
+
+def extract_user_text(payload: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for m in payload.get("messages") or []:
+        if m.get("role") == "user":
+            c = m.get("content")
+            if isinstance(c, str):
+                parts.append(c)
+            elif isinstance(c, list):
+                for p in c:
+                    if isinstance(p, dict) and isinstance(p.get("text"), str):
+                        parts.append(p["text"])
+    return "\n".join(parts)
+
+
+def is_hard_reasoning_prompt(payload: dict[str, Any]) -> bool:
+    txt = extract_user_text(payload)
+    return bool(HARD_REASONING_RE.search(txt))
+
+
+def extract_canonical_short_answer(text: str) -> str | None:
+    """Extract normalized final short answer (\\boxed{...}, ANSWER: <num>, or MCQ letter) for fast consensus voting."""
+    s = (text or "").strip()
+    if not s:
+        return None
+    # Match last \boxed{...} supporting one level of nested braces
+    boxed = re.findall(r"\\boxed\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}", s)
+    if boxed:
+        ans = re.sub(r"\s+", "", boxed[-1].strip()).strip("$")
+        if ans:
+            if re.fullmatch(r"-?\d+", ans):
+                ans = str(int(ans))
+            return f"boxed:{ans}"
+    # Match explicit standalone MCQ answer line like "ANSWER: C" or "**Final Answer:** (B)"
+    m = re.search(
+        r"(?:^|\n)\s*\*{0,2}(?:final\s+)?answer\*{0,2}\s*[:\-]\s*\*{0,2}\s*\(?([A-J])\)?\*{0,2}\.?\s*$",
+        s,
+        re.I,
+    )
+    if m:
+        return f"mcq:{m.group(1).upper()}"
+    # Match explicit numeric / short math answer line like "ANSWER: 423" or "**Final Answer:** $042$"
+    m_num = re.search(
+        r"(?:^|\n)\s*\*{0,2}(?:final\s+)?answer\*{0,2}\s*[:\-]\s*\*{0,2}\s*\$?(-?\d+(?:[./]\d+)?)\$?\*{0,2}\.?\s*$",
+        s,
+        re.I,
+    )
+    if m_num:
+        raw_num = m_num.group(1)
+        if re.fullmatch(r"-?\d+", raw_num):
+            raw_num = str(int(raw_num))
+        return f"num:{raw_num}"
+    return None
+
+
 def is_loop_requested(payload: dict[str, Any], headers: Any) -> int:
     """Return effective loop depth (1 = untouched fast path, 2 = opt-in verification loop)."""
     model = str(payload.get("model", ""))
+    if model.endswith("-loop-t2") or model.endswith("-loop-t3") or model.endswith("-best3") or model.endswith("-auto"):
+        return 1
     hdr_val = None
     if headers is not None:
         hdr_val = headers.get("X-Qwen4-Loop-Depth") or headers.get("x-qwen4-loop-depth")
@@ -402,8 +522,12 @@ class SparkClusterRouter:
         backends: list[str],
         trace_dir: Path | None = None,
         dream_state_dir: Path | None = None,
+        loop_t2_backends: list[str] | None = None,
+        loop_t3_backends: list[str] | None = None,
     ):
         self.backends = [BackendState(u, f"spark{i+1}") for i, u in enumerate(backends)]
+        self.loop_t2_backends = [BackendState(u, f"loop-t2-{i+1}") for i, u in enumerate(loop_t2_backends or [])]
+        self.loop_t3_backends = [BackendState(u, f"loop-t3-{i+1}") for i, u in enumerate(loop_t3_backends or [])]
         self.lock = threading.Lock()
         self.trace_dir = trace_dir
         self.dream_state_dir = dream_state_dir
@@ -413,6 +537,11 @@ class SparkClusterRouter:
             "d1_requests": 0,
             "d2_loop_requests": 0,
             "d2_revisions": 0,
+            "best_of_n_requests": 0,
+            "best_of_n_majority_hits": 0,
+            "auto_requests": 0,
+            "neural_loop_requests": 0,
+            "anthropic_requests": 0,
             "dream_reloads": 0,
             "started_at": time.time(),
         }
@@ -468,20 +597,22 @@ class SparkClusterRouter:
             })
         return out
 
-    def select_backend(self, prefix_key: str) -> BackendState:
+    def select_backend(self, prefix_key: str, pool: list[BackendState] | None = None) -> BackendState:
         """Pick the prefix-affine healthy Spark, overflowing if heavily skewed."""
         with self.lock:
-            healthy = [b for b in self.backends if b.healthy] or list(self.backends)
+            target_pool = pool if pool else self.backends
+            healthy = [b for b in target_pool if b.healthy] or list(target_pool)
             if len(healthy) == 1:
                 chosen = healthy[0]
             else:
                 digest = hashlib.blake2b(prefix_key.encode("utf-8", "ignore"), digest_size=8).digest()
-                h_idx = int.from_bytes(digest, "big") % len(self.backends)
-                # Dreaming Tier 2 hot-prefix pin override if present
-                h_hex = digest.hex()
-                if h_hex in self.prefix_pins:
-                    h_idx = self.prefix_pins[h_hex]
-                preferred = self.backends[h_idx]
+                h_idx = int.from_bytes(digest, "big") % len(target_pool)
+                # Dreaming Tier 2 hot-prefix pin override if present (base pool only)
+                if target_pool is self.backends:
+                    h_hex = digest.hex()
+                    if h_hex in self.prefix_pins:
+                        h_idx = self.prefix_pins[h_hex]
+                preferred = target_pool[h_idx]
                 min_inf = min(b.inflight for b in healthy)
                 # Keep strong KV cache affinity unless preferred has >= 2 more in-flight streams than idle peers
                 if preferred.healthy and preferred.inflight <= min_inf + 1:
@@ -490,6 +621,19 @@ class SparkClusterRouter:
                     chosen = min(healthy, key=lambda b: (b.inflight, b.total_requests))
             chosen.inflight += 1
             chosen.total_requests += 1
+            return chosen
+
+    def select_diverse_backends(self, n: int, prefix_key: str) -> list[BackendState]:
+        """Select N backends for parallel Best-of-N, spreading across distinct healthy Sparks when available."""
+        with self.lock:
+            healthy = [b for b in self.backends if b.healthy] or list(self.backends)
+            ordered = sorted(healthy, key=lambda b: (b.inflight, b.total_requests))
+            chosen: list[BackendState] = []
+            for i in range(n):
+                b = ordered[i % len(ordered)]
+                b.inflight += 1
+                b.total_requests += 1
+                chosen.append(b)
             return chosen
 
     def release_backend(self, b: BackendState, ok: bool, latency_ms: float) -> None:
@@ -512,7 +656,7 @@ class SparkClusterRouter:
             pass
 
 
-def _post_json(url: str, body: dict[str, Any], timeout: float = 300.0) -> tuple[int, bytes, dict[str, str]]:
+def _post_json(url: str, body: dict[str, Any], timeout: float = BACKEND_HTTP_TIMEOUT) -> tuple[int, bytes, dict[str, str]]:
     data = json.dumps(body).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
     try:
@@ -526,8 +670,191 @@ def _normalize_backend_body(payload: dict[str, Any]) -> dict[str, Any]:
     """Strip router-only keys and normalize model/effort for Basalt backend."""
     clean = dict(payload)
     clean.pop("loop_depth", None)
+    clean.pop("best_of_n", None)
     clean["model"] = BACKEND_MODEL_NAME
     return clean
+
+
+def apply_auto_routing(payload: dict[str, Any], router: SparkClusterRouter) -> tuple[dict[str, Any], list[BackendState] | None, str]:
+    """Task-adaptive routing for `qwen4-35b-a3b-auto`:
+      - Tool-calling requests (without explicit effort/temp override) -> d=1, effort=low, temp=0.0 (peak BFCL speed+IQ)
+      - Hard algorithmic/Olympiad math/proof prompts -> co-resident T=3/T=2 neural loop if available, else d=1 xhigh
+      - Standard STEM/code/chat -> fast d=1
+    """
+    mod = dict(payload)
+    has_tools = bool(mod.get("tools"))
+    if has_tools:
+        if "reasoning_effort" not in mod and not (isinstance(mod.get("chat_template_kwargs"), dict) and "enable_thinking" in mod["chat_template_kwargs"]):
+            mod["reasoning_effort"] = "low"
+        if "temperature" not in mod:
+            mod["temperature"] = 0.0
+        return mod, None, "auto_tools_low"
+    if not has_multimodal_content(mod) and is_hard_reasoning_prompt(mod):
+        if router.loop_t3_backends:
+            return mod, router.loop_t3_backends, "auto_hard_t3"
+        if router.loop_t2_backends:
+            return mod, router.loop_t2_backends, "auto_hard_t2"
+        if "reasoning_effort" not in mod:
+            mod["reasoning_effort"] = "xhigh"
+        return mod, None, "auto_hard_xhigh"
+    return mod, None, "auto_d1"
+
+
+def run_best_of_n_consensus(
+    router: SparkClusterRouter,
+    orig_payload: dict[str, Any],
+    n: int,
+    prefix_key: str,
+) -> tuple[int, dict[str, Any]]:
+    """Run N independent candidate trajectories in parallel across Sparks + majority vote or synthesis + AST check."""
+    t0 = time.perf_counter()
+    chosen_backends = router.select_diverse_backends(n, prefix_key)
+    base_body = _normalize_backend_body(orig_payload)
+    base_body["stream"] = False
+    # Encourage mild diversity across candidates when caller passed greedy temp=0 or omitted temp
+    orig_temp = orig_payload.get("temperature")
+
+    def _run_cand(idx: int, b: BackendState) -> tuple[int, dict[str, Any] | None, float]:
+        tb0 = time.perf_counter()
+        cb = dict(base_body)
+        if orig_temp is None or (isinstance(orig_temp, (int, float)) and float(orig_temp) == 0.0):
+            cb["temperature"] = 0.0 if idx == 0 else (0.6 if idx == 1 else 0.85)
+        cb["seed"] = 42 + idx * 997
+        ok_c = False
+        try:
+            st, raw, _ = _post_json(f"{b.url}/v1/chat/completions", cb)
+            ok_c = st == 200
+            obj = json.loads(raw.decode("utf-8", "replace")) if raw else None
+            return st, obj, (time.perf_counter() - tb0) * 1000.0
+        except Exception as exc:
+            return 502, {"error": str(exc)}, (time.perf_counter() - tb0) * 1000.0
+        finally:
+            router.release_backend(b, ok_c, (time.perf_counter() - tb0) * 1000.0)
+
+    candidates: list[dict[str, Any]] = []
+    last_err: tuple[int, dict[str, Any]] = (502, {"error": "all best-of-n candidates failed"})
+    with concurrent.futures.ThreadPoolExecutor(max_workers=n) as ex:
+        futs = [ex.submit(_run_cand, i, b) for i, b in enumerate(chosen_backends)]
+        for fut in futs:
+            st, obj, _ = fut.result()
+            if st == 200 and isinstance(obj, dict):
+                candidates.append(obj)
+            elif isinstance(obj, dict):
+                last_err = (st, obj)
+
+    if not candidates:
+        return last_err
+
+    # Extract contents & check for clean majority consensus on boxed math / MCQ answers (0 extra latency!)
+    contents: list[str] = []
+    votes: list[tuple[int, str]] = []
+    for i, c in enumerate(candidates):
+        msg = ((c.get("choices") or [{}])[0]).get("message") or {}
+        txt = (msg.get("content") or "").strip()
+        contents.append(txt)
+        canon = extract_canonical_short_answer(txt)
+        if canon:
+            votes.append((i, canon))
+
+    tot_comp = sum(int((c.get("usage") or {}).get("completion_tokens", 0)) for c in candidates)
+    prompt_toks = int((candidates[0].get("usage") or {}).get("prompt_tokens", 0))
+
+    if votes:
+        counts = Counter(v for _, v in votes)
+        top_ans, top_cnt = counts.most_common(1)[0]
+        if top_cnt >= (n // 2) + 1:
+            win_idx = next(i for i, v in votes if v == top_ans)
+            winner = dict(candidates[win_idx])
+            with router.lock:
+                router.stats["best_of_n_majority_hits"] += 1
+            winner["model"] = orig_payload.get("model") or BEST3_MODEL_NAME
+            winner["usage"] = {
+                "prompt_tokens": prompt_toks,
+                "completion_tokens": tot_comp,
+                "total_tokens": prompt_toks + tot_comp,
+                "best_of_n": n,
+            }
+            winner["qwen4_best_of_n"] = {
+                "n": n,
+                "valid_candidates": len(candidates),
+                "mode": "majority_vote",
+                "consensus": top_ans,
+                "agreement": f"{top_cnt}/{len(candidates)}",
+                "total_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            }
+            return 200, winner
+
+    # If all non-empty candidates are identical and pass AST lint, return immediately
+    non_empty = [t for t in contents if t]
+    if len(non_empty) == len(candidates) and len(set(non_empty)) == 1 and not _lint_python_blocks(non_empty[0]):
+        winner = dict(candidates[0])
+        winner["model"] = orig_payload.get("model") or BEST3_MODEL_NAME
+        winner["usage"] = {"prompt_tokens": prompt_toks, "completion_tokens": tot_comp, "total_tokens": prompt_toks + tot_comp, "best_of_n": n}
+        winner["qwen4_best_of_n"] = {"n": n, "valid_candidates": len(candidates), "mode": "unanimous", "total_ms": round((time.perf_counter() - t0) * 1000.0, 1)}
+        return 200, winner
+
+    # Synthesize consensus across candidates + AST lint annotations
+    synth_backend = router.select_backend(prefix_key)
+    ok_s = False
+    ts0 = time.perf_counter()
+    try:
+        cand_blocks: list[str] = []
+        for idx, txt in enumerate(contents):
+            issues = _lint_python_blocks(txt)
+            note = f" [AST warnings: {'; '.join(issues)}]" if issues else " [AST clean]"
+            cand_blocks.append(f"=== Candidate {idx + 1}{note} ===\n{txt}")
+        orig_msgs = list(orig_payload.get("messages") or [])
+        synth_msgs = list(orig_msgs) + [{
+            "role": "user",
+            "content": (
+                f"{BEST_OF_N_SYSTEM}\n\n"
+                "Below are independent candidate solutions to the user's request above:\n\n"
+                + "\n\n".join(cand_blocks)
+                + "\n\nReturn ONLY the single verified final answer fulfilling the original request."
+            ),
+        }]
+        sb = _normalize_backend_body(orig_payload)
+        sb["messages"] = synth_msgs
+        sb["stream"] = False
+        sb["temperature"] = 0.0
+        sb["reasoning_effort"] = "high"
+        sb["reasoning_budget_tokens"] = 2048
+        sb["max_tokens"] = max(int(orig_payload.get("max_tokens") or 1024) * 2, 4096)
+        st_s, raw_s, _ = _post_json(f"{synth_backend.url}/v1/chat/completions", sb)
+        ok_s = st_s == 200
+        if ok_s:
+            s_resp = json.loads(raw_s.decode("utf-8", "replace"))
+            s_msg = ((s_resp.get("choices") or [{}])[0]).get("message") or {}
+            s_txt = (s_msg.get("content") or "").strip()
+            s_comp = int((s_resp.get("usage") or {}).get("completion_tokens", 0))
+            if s_txt and not _lint_python_blocks(s_txt):
+                s_resp["model"] = orig_payload.get("model") or BEST3_MODEL_NAME
+                s_resp["usage"] = {
+                    "prompt_tokens": prompt_toks,
+                    "completion_tokens": tot_comp + s_comp,
+                    "total_tokens": prompt_toks + tot_comp + s_comp,
+                    "best_of_n": n,
+                }
+                s_resp["qwen4_best_of_n"] = {
+                    "n": n,
+                    "valid_candidates": len(candidates),
+                    "mode": "synthesized",
+                    "total_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                }
+                return 200, s_resp
+    finally:
+        router.release_backend(synth_backend, ok_s, (time.perf_counter() - ts0) * 1000.0)
+
+    # Fallback: prefer first AST-clean non-empty candidate
+    best_idx = 0
+    for i, txt in enumerate(contents):
+        if txt and not _lint_python_blocks(txt):
+            best_idx = i
+            break
+    winner = dict(candidates[best_idx])
+    winner["model"] = orig_payload.get("model") or BEST3_MODEL_NAME
+    winner["qwen4_best_of_n"] = {"n": n, "valid_candidates": len(candidates), "mode": "fallback_clean", "total_ms": round((time.perf_counter() - t0) * 1000.0, 1)}
+    return 200, winner
 
 
 def _build_pass2_body(orig_payload: dict[str, Any], pass1_content: str, pass1_reasoning: str) -> dict[str, Any]:
@@ -758,15 +1085,19 @@ def make_handler(router: SparkClusterRouter):
                 return
             if self.path == "/v1/models":
                 now = int(time.time())
-                self._send_json(200, {
-                    "object": "list",
-                    "data": [
-                        {"id": BASE_MODEL_NAME, "object": "model", "created": now, "owned_by": "bonellisystems", "loop_depth": 1},
-                        {"id": LOOP_MODEL_NAME, "object": "model", "created": now, "owned_by": "bonellisystems", "loop_depth": 2},
-                        {"id": MAX_MODEL_NAME, "object": "model", "created": now, "owned_by": "bonellisystems", "loop_depth": 2, "thinking": "pass1+pass2"},
-                        {"id": BACKEND_MODEL_NAME, "object": "model", "created": now, "owned_by": "bonellisystems", "loop_depth": 1},
-                    ],
-                })
+                models = [
+                    {"id": BASE_MODEL_NAME, "object": "model", "created": now, "owned_by": "bonellisystems", "loop_depth": 1},
+                    {"id": LOOP_MODEL_NAME, "object": "model", "created": now, "owned_by": "bonellisystems", "loop_depth": 2},
+                    {"id": MAX_MODEL_NAME, "object": "model", "created": now, "owned_by": "bonellisystems", "loop_depth": 2, "thinking": "pass1+pass2"},
+                    {"id": AUTO_MODEL_NAME, "object": "model", "created": now, "owned_by": "bonellisystems", "mode": "task_adaptive"},
+                    {"id": BEST3_MODEL_NAME, "object": "model", "created": now, "owned_by": "bonellisystems", "best_of_n": 3},
+                    {"id": BACKEND_MODEL_NAME, "object": "model", "created": now, "owned_by": "bonellisystems", "loop_depth": 1},
+                ]
+                if router.loop_t2_backends:
+                    models.append({"id": LOOP_T2_MODEL_NAME, "object": "model", "created": now, "owned_by": "bonellisystems", "neural_loop": 2})
+                if router.loop_t3_backends:
+                    models.append({"id": LOOP_T3_MODEL_NAME, "object": "model", "created": now, "owned_by": "bonellisystems", "neural_loop": 3})
+                self._send_json(200, {"object": "list", "data": models})
                 return
             if self.path == "/v1/cluster/status":
                 health = router.check_health_all()
@@ -793,7 +1124,7 @@ def make_handler(router: SparkClusterRouter):
                 self._send_json(200, res)
                 return
 
-            if self.path not in ("/v1/chat/completions", "/v1/completions"):
+            if self.path not in ("/v1/chat/completions", "/v1/completions", "/v1/messages"):
                 self._send_json(404, {"error": f"unsupported endpoint: {self.path}"})
                 return
 
@@ -804,9 +1135,40 @@ def make_handler(router: SparkClusterRouter):
                 return
 
             prefix_key = extract_prefix_key(payload)
-            loop_depth = is_loop_requested(payload, self.headers) if self.path == "/v1/chat/completions" else 1
             stream = bool(payload.get("stream", False))
-            backend = router.select_backend(prefix_key)
+
+            # Parallel Best-of-N trajectory consensus (non-streaming chat completions)
+            best_n = requested_best_of_n(payload, self.headers) if self.path == "/v1/chat/completions" else 1
+            if best_n >= 2 and not stream and not has_multimodal_content(payload):
+                with router.lock:
+                    router.stats["best_of_n_requests"] += 1
+                code, resp_obj = run_best_of_n_consensus(router, payload, best_n, prefix_key)
+                self._send_json(code, resp_obj)
+                return
+
+            # Task-adaptive auto routing and optional co-resident neural loop backend selection
+            target_pool: list[BackendState] | None = None
+            auto_route = ""
+            if self.path == "/v1/chat/completions":
+                neural_t = requested_neural_loop_tier(payload, self.headers)
+                if neural_t == 3 and router.loop_t3_backends:
+                    target_pool = router.loop_t3_backends
+                    with router.lock:
+                        router.stats["neural_loop_requests"] += 1
+                elif neural_t == 2 and router.loop_t2_backends:
+                    target_pool = router.loop_t2_backends
+                    with router.lock:
+                        router.stats["neural_loop_requests"] += 1
+                elif is_auto_requested(payload):
+                    with router.lock:
+                        router.stats["auto_requests"] += 1
+                    payload, target_pool, auto_route = apply_auto_routing(payload, router)
+                    if target_pool is not None:
+                        with router.lock:
+                            router.stats["neural_loop_requests"] += 1
+
+            loop_depth = is_loop_requested(payload, self.headers) if (self.path == "/v1/chat/completions" and target_pool is None) else 1
+            backend = router.select_backend(prefix_key, pool=target_pool)
             t0 = time.perf_counter()
             ok = False
             try:
@@ -849,7 +1211,7 @@ def make_handler(router: SparkClusterRouter):
                         if payload.get("stream_options"):
                             p2_body["stream_options"] = payload["stream_options"]
                         p2_bytes = json.dumps(p2_body).encode("utf-8")
-                        conn = http.client.HTTPConnection(backend.parsed.hostname, backend.parsed.port or 80, timeout=300)
+                        conn = http.client.HTTPConnection(backend.parsed.hostname, backend.parsed.port or 80, timeout=BACKEND_HTTP_TIMEOUT)
                         conn.request("POST", "/v1/chat/completions", body=p2_bytes, headers={"Content-Type": "application/json", "Connection": "close"})
                         upstream = conn.getresponse()
                         ok = upstream.status == 200
@@ -895,14 +1257,22 @@ def make_handler(router: SparkClusterRouter):
                         })
                     return
 
-                # Fast path: d=1 zero-overhead streaming or non-streaming passthrough
+                # Fast path: d=1 zero-overhead streaming or non-streaming passthrough (OpenAI & Anthropic /v1/messages)
                 with router.lock:
                     router.stats["d1_requests"] += 1
+                    if self.path == "/v1/messages":
+                        router.stats["anthropic_requests"] += 1
                 fwd = _normalize_backend_body(payload)
                 fwd_bytes = json.dumps(fwd).encode("utf-8")
+                fwd_headers = {"Content-Type": "application/json", "Connection": "close"}
+                if self.path == "/v1/messages":
+                    for hk in ("anthropic-version", "anthropic-beta", "x-api-key"):
+                        hv = self.headers.get(hk)
+                        if hv:
+                            fwd_headers[hk] = hv
 
-                conn = http.client.HTTPConnection(backend.parsed.hostname, backend.parsed.port or 80, timeout=300)
-                conn.request("POST", self.path, body=fwd_bytes, headers={"Content-Type": "application/json", "Connection": "close"})
+                conn = http.client.HTTPConnection(backend.parsed.hostname, backend.parsed.port or 80, timeout=BACKEND_HTTP_TIMEOUT)
+                conn.request("POST", self.path, body=fwd_bytes, headers=fwd_headers)
                 upstream = conn.getresponse()
                 ok = upstream.status == 200
                 if stream:
@@ -953,15 +1323,21 @@ def main() -> int:
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--backends", required=True, help="Comma-separated Basalt backend URLs (1, 2, or 4 Sparks)")
+    ap.add_argument("--loop-t2-backends", default="", help="Optional comma-separated co-resident Looped-Qwen4 T=2 backend URLs")
+    ap.add_argument("--loop-t3-backends", default="", help="Optional comma-separated co-resident Looped-Qwen4 T=3 backend URLs")
     ap.add_argument("--trace-dir", default=os.path.expanduser("~/qwen4/state/traces"))
     ap.add_argument("--dream-state-dir", default=os.path.expanduser("~/qwen4/state"))
     args = ap.parse_args()
 
     backends = [u.strip() for u in args.backends.split(",") if u.strip()]
+    loop_t2 = [u.strip() for u in args.loop_t2_backends.split(",") if u.strip()]
+    loop_t3 = [u.strip() for u in args.loop_t3_backends.split(",") if u.strip()]
     router = SparkClusterRouter(
         backends=backends,
         trace_dir=Path(args.trace_dir) if args.trace_dir else None,
         dream_state_dir=Path(args.dream_state_dir) if args.dream_state_dir else None,
+        loop_t2_backends=loop_t2,
+        loop_t3_backends=loop_t3,
     )
     router.check_health_all()
     srv = ThreadingHTTPServer((args.host, args.port), make_handler(router))
@@ -969,6 +1345,8 @@ def main() -> int:
     print(f"  d=1 (zero-overhead): {BASE_MODEL_NAME}", flush=True)
     print(f"  d=2 (opt-in loop)  : {LOOP_MODEL_NAME}", flush=True)
     print(f"  d=2 (max-IQ 100%)  : {MAX_MODEL_NAME}", flush=True)
+    print(f"  auto (adaptive)    : {AUTO_MODEL_NAME}", flush=True)
+    print(f"  best-of-3 parallel : {BEST3_MODEL_NAME}", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

@@ -254,6 +254,71 @@ class TestRouterInvariants(unittest.TestCase):
         self.assertEqual(out["choices"][0]["message"]["content"], fixed)
         self.assertEqual(out["usage"]["completion_tokens"], 30 + 35 + 40)
 
+    def test_auto_routing_and_neural_loop_and_best_of_n(self):
+        # Task-adaptive auto routing: tools default to low/temp=0.0; hard prompts pick T=3 if present else xhigh
+        router_t3 = R.SparkClusterRouter(
+            ["http://s1:8091", "http://s2:8091", "http://s3:8091"],
+            loop_t3_backends=["http://s1:8093"],
+        )
+        tool_req = {
+            "model": "qwen4-35b-a3b-auto",
+            "messages": [{"role": "user", "content": "Get weather in Tokyo"}],
+            "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+        }
+        mod_t, pool_t, tag_t = R.apply_auto_routing(tool_req, router_t3)
+        self.assertEqual(tag_t, "auto_tools_low")
+        self.assertIsNone(pool_t)
+        self.assertEqual(mod_t["reasoning_effort"], "low")
+        self.assertEqual(mod_t["temperature"], 0.0)
+
+        hard_req = {
+            "model": "qwen4-35b-a3b-auto",
+            "messages": [{"role": "user", "content": "Solve this AIME Olympiad problem and write \\boxed{answer}."}],
+        }
+        _, pool_h, tag_h = R.apply_auto_routing(hard_req, router_t3)
+        self.assertEqual(tag_h, "auto_hard_t3")
+        self.assertEqual(pool_h, router_t3.loop_t3_backends)
+
+        router_d1 = R.SparkClusterRouter(["http://s1:8091"])
+        mod_h2, pool_h2, tag_h2 = R.apply_auto_routing(hard_req, router_d1)
+        self.assertEqual(tag_h2, "auto_hard_xhigh")
+        self.assertIsNone(pool_h2)
+        self.assertEqual(mod_h2["reasoning_effort"], "xhigh")
+
+        # Canonical short answer extraction & Best-of-3 majority vote short-circuit
+        self.assertEqual(R.extract_canonical_short_answer("Therefore the answer is \\boxed{042}."), "boxed:42")
+        self.assertEqual(R.extract_canonical_short_answer("Reasoning...\nANSWER: C"), "mcq:C")
+        self.assertEqual(R.extract_canonical_short_answer("Steps...\nANSWER: 042"), "num:42")
+        self.assertEqual(R.extract_canonical_short_answer("Steps...\n**Final Answer:** $42$."), "num:42")
+        self.assertEqual(R.requested_best_of_n({"model": "qwen4-35b-a3b-best3"}, None), 3)
+        self.assertEqual(R.requested_neural_loop_tier({"model": "qwen4-35b-a3b-loop-t3"}, None), 3)
+
+        c1 = {"choices": [{"message": {"content": "Thus \\boxed{391}"}}], "usage": {"prompt_tokens": 20, "completion_tokens": 100}}
+        c2 = {"choices": [{"message": {"content": "Oops \\boxed{390}"}}], "usage": {"prompt_tokens": 20, "completion_tokens": 110}}
+        c3 = {"choices": [{"message": {"content": "Verified \\boxed{391}"}}], "usage": {"prompt_tokens": 20, "completion_tokens": 120}}
+        with mock.patch.object(
+            R,
+            "_post_json",
+            side_effect=[
+                (200, json.dumps(c1).encode(), {}),
+                (200, json.dumps(c2).encode(), {}),
+                (200, json.dumps(c3).encode(), {}),
+            ],
+        ):
+            code, out = R.run_best_of_n_consensus(
+                router_t3,
+                {"model": "qwen4-35b-a3b-best3", "messages": [{"role": "user", "content": "17*23?"}]},
+                3,
+                "user:17*23?",
+            )
+        self.assertEqual(code, 200)
+        self.assertEqual(out["qwen4_best_of_n"]["mode"], "majority_vote")
+        self.assertEqual(out["qwen4_best_of_n"]["consensus"], "boxed:391")
+        self.assertIn("391", out["choices"][0]["message"]["content"])
+        self.assertEqual(out["usage"]["completion_tokens"], 330)
+        # All backends released back to inflight=0
+        self.assertTrue(all(b.inflight == 0 for b in router_t3.backends))
+
 
 class TestDreamingInvariants(unittest.TestCase):
     def _make_cfg(self, tmp: Path) -> dict:
