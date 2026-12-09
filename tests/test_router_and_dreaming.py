@@ -285,39 +285,62 @@ class TestRouterInvariants(unittest.TestCase):
         self.assertIsNone(pool_h2)
         self.assertEqual(mod_h2["reasoning_effort"], "xhigh")
 
-        # Canonical short answer extraction & Best-of-3 majority vote short-circuit
-        self.assertEqual(R.extract_canonical_short_answer("Therefore the answer is \\boxed{042}."), "boxed:42")
+        # Canonical short answer extraction & Best-of-3 majority vote short-circuit (unified boxed + ANSWER:)
+        self.assertEqual(R.extract_canonical_short_answer("Therefore the answer is \\boxed{042}."), "num:42")
+        self.assertEqual(R.extract_canonical_short_answer("Thus \\boxed{C}."), "mcq:C")
         self.assertEqual(R.extract_canonical_short_answer("Reasoning...\nANSWER: C"), "mcq:C")
         self.assertEqual(R.extract_canonical_short_answer("Steps...\nANSWER: 042"), "num:42")
         self.assertEqual(R.extract_canonical_short_answer("Steps...\n**Final Answer:** $42$."), "num:42")
+        self.assertEqual(R.extract_canonical_short_answer("Result: \\boxed{\\frac{3}{4}}"), "boxed:\\frac{3}{4}")
         self.assertEqual(R.requested_best_of_n({"model": "qwen4-35b-a3b-best3"}, None), 3)
         self.assertEqual(R.requested_neural_loop_tier({"model": "qwen4-35b-a3b-loop-t3"}, None), 3)
 
+        # Verify thinking best3 avoids temp=0.0 (uses 0.45/0.65/0.85) and matches boxed + ANSWER: consensus
         c1 = {"choices": [{"message": {"content": "Thus \\boxed{391}"}}], "usage": {"prompt_tokens": 20, "completion_tokens": 100}}
         c2 = {"choices": [{"message": {"content": "Oops \\boxed{390}"}}], "usage": {"prompt_tokens": 20, "completion_tokens": 110}}
-        c3 = {"choices": [{"message": {"content": "Verified \\boxed{391}"}}], "usage": {"prompt_tokens": 20, "completion_tokens": 120}}
-        with mock.patch.object(
-            R,
-            "_post_json",
-            side_effect=[
-                (200, json.dumps(c1).encode(), {}),
-                (200, json.dumps(c2).encode(), {}),
-                (200, json.dumps(c3).encode(), {}),
-            ],
-        ):
+        c3 = {"choices": [{"message": {"content": "Verified.\nANSWER: 391"}}], "usage": {"prompt_tokens": 20, "completion_tokens": 120}}
+        seen_temps_think = []
+
+        def _fake_think(url, body, timeout=None):
+            seen_temps_think.append(body.get("temperature"))
+            idx = len(seen_temps_think) - 1
+            return 200, json.dumps([c1, c2, c3][idx]).encode(), {}
+
+        with mock.patch.object(R, "_post_json", side_effect=_fake_think):
             code, out = R.run_best_of_n_consensus(
                 router_t3,
-                {"model": "qwen4-35b-a3b-best3", "messages": [{"role": "user", "content": "17*23?"}]},
+                {"model": "qwen4-35b-a3b-best3", "reasoning_effort": "xhigh", "temperature": 0.0,
+                 "messages": [{"role": "user", "content": "17*23?"}]},
                 3,
                 "user:17*23?",
             )
         self.assertEqual(code, 200)
+        self.assertEqual(sorted(seen_temps_think), [0.45, 0.65, 0.85])
         self.assertEqual(out["qwen4_best_of_n"]["mode"], "majority_vote")
-        self.assertEqual(out["qwen4_best_of_n"]["consensus"], "boxed:391")
+        self.assertEqual(out["qwen4_best_of_n"]["consensus"], "num:391")
         self.assertIn("391", out["choices"][0]["message"]["content"])
         self.assertEqual(out["usage"]["completion_tokens"], 330)
         # All backends released back to inflight=0
         self.assertTrue(all(b.inflight == 0 for b in router_t3.backends))
+
+        # Verify non-thinking best3 keeps greedy 0.0 anchor (0.0/0.4/0.7)
+        seen_temps_nothink = []
+
+        def _fake_nothink(url, body, timeout=None):
+            seen_temps_nothink.append(body.get("temperature"))
+            return 200, json.dumps({"choices": [{"message": {"content": "ANSWER: B"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}).encode(), {}
+
+        with mock.patch.object(R, "_post_json", side_effect=_fake_nothink):
+            code2, out2 = R.run_best_of_n_consensus(
+                router_t3,
+                {"model": "qwen4-35b-a3b-best3", "chat_template_kwargs": {"enable_thinking": False},
+                 "messages": [{"role": "user", "content": "Pick B"}]},
+                3,
+                "user:Pick B",
+            )
+        self.assertEqual(code2, 200)
+        self.assertEqual(sorted(seen_temps_nothink), [0.0, 0.4, 0.7])
+        self.assertEqual(out2["qwen4_best_of_n"]["consensus"], "mcq:B")
 
 
 class TestDreamingInvariants(unittest.TestCase):

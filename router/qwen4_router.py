@@ -433,10 +433,15 @@ def extract_canonical_short_answer(text: str) -> str | None:
     if boxed:
         ans = re.sub(r"\s+", "", boxed[-1].strip()).strip("$")
         if ans:
+            m_let = re.fullmatch(r"\(?([A-Ja-j])\)?", ans)
+            if m_let:
+                return f"mcq:{m_let.group(1).upper()}"
             if re.fullmatch(r"-?\d+", ans):
-                ans = str(int(ans))
+                return f"num:{int(ans)}"
+            if re.fullmatch(r"-?\d+(?:[./]\d+)?", ans):
+                return f"num:{ans}"
             return f"boxed:{ans}"
-    # Match explicit standalone MCQ answer line like "ANSWER: C" or "**Final Answer:** (B)"
+    # Match explicit standalone MCQ answer line like "ANSWER: C", "**Final Answer:** (B)", or "The answer is (G)."
     m = re.search(
         r"(?:^|\n)\s*\*{0,2}(?:final\s+)?answer\*{0,2}\s*[:\-]\s*\*{0,2}\s*\(?([A-J])\)?\*{0,2}\.?\s*$",
         s,
@@ -444,6 +449,13 @@ def extract_canonical_short_answer(text: str) -> str | None:
     )
     if m:
         return f"mcq:{m.group(1).upper()}"
+    m_the = re.search(
+        r"(?:the\s+(?:final\s+|correct\s+)?answer\s+is)\s*[:\-]?\s*\*{0,2}\(?([A-J])\)?\*{0,2}\.?\s*$",
+        s,
+        re.I,
+    )
+    if m_the:
+        return f"mcq:{m_the.group(1).upper()}"
     # Match explicit numeric / short math answer line like "ANSWER: 423" or "**Final Answer:** $042$"
     m_num = re.search(
         r"(?:^|\n)\s*\*{0,2}(?:final\s+)?answer\*{0,2}\s*[:\-]\s*\*{0,2}\s*\$?(-?\d+(?:[./]\d+)?)\$?\*{0,2}\.?\s*$",
@@ -711,14 +723,24 @@ def run_best_of_n_consensus(
     chosen_backends = router.select_diverse_backends(n, prefix_key)
     base_body = _normalize_backend_body(orig_payload)
     base_body["stream"] = False
-    # Encourage mild diversity across candidates when caller passed greedy temp=0 or omitted temp
+    # Encourage mild diversity across candidates when caller passed greedy temp=0 or omitted temp.
+    # For thinking/reasoning requests, avoid temp=0.0 (which can trigger CoT wrap-up repetition loops)
+    # and sample at (0.45, 0.65, 0.85); keep greedy 0.0 anchor for non-thinking / tool-calling requests.
     orig_temp = orig_payload.get("temperature")
+    ctk = orig_payload.get("chat_template_kwargs") if isinstance(orig_payload.get("chat_template_kwargs"), dict) else {}
+    re_eff = str(orig_payload.get("reasoning_effort") or ctk.get("reasoning_effort") or "").lower()
+    thinking_on = not (
+        ctk.get("enable_thinking") is False
+        or re_eff in ("none", "off")
+        or bool(orig_payload.get("tools"))
+    )
+    cand_temps = (0.45, 0.65, 0.85) if thinking_on else (0.0, 0.4, 0.7)
 
     def _run_cand(idx: int, b: BackendState) -> tuple[int, dict[str, Any] | None, float]:
         tb0 = time.perf_counter()
         cb = dict(base_body)
         if orig_temp is None or (isinstance(orig_temp, (int, float)) and float(orig_temp) == 0.0):
-            cb["temperature"] = 0.0 if idx == 0 else (0.6 if idx == 1 else 0.85)
+            cb["temperature"] = cand_temps[idx] if idx < len(cand_temps) else cand_temps[-1]
         cb["seed"] = 42 + idx * 997
         ok_c = False
         try:
@@ -816,10 +838,10 @@ def run_best_of_n_consensus(
         sb = _normalize_backend_body(orig_payload)
         sb["messages"] = synth_msgs
         sb["stream"] = False
-        sb["temperature"] = 0.0
+        sb["temperature"] = 0.25 if thinking_on else 0.0
         sb["reasoning_effort"] = "high"
-        sb["reasoning_budget_tokens"] = 2048
-        sb["max_tokens"] = max(int(orig_payload.get("max_tokens") or 1024) * 2, 4096)
+        sb["reasoning_budget_tokens"] = 4096
+        sb["max_tokens"] = min(max(int(orig_payload.get("max_tokens") or 1024) * 2, 8192 if thinking_on else 4096), 16384)
         st_s, raw_s, _ = _post_json(f"{synth_backend.url}/v1/chat/completions", sb)
         ok_s = st_s == 200
         if ok_s:

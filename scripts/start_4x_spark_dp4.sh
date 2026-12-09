@@ -25,6 +25,11 @@ MAX_RUNNING="${MAX_RUNNING:-64}"
 ANSWER_ROOM="${ANSWER_ROOM:-4096}"
 REASONING_BUDGET_TOKENS="${REASONING_BUDGET_TOKENS:-65536}"
 BACKEND_MODEL="${QWEN4_BACKEND_MODEL:-$(basename "$MODEL_PACK" .basalt)}"
+LOOP_FLAGS=""
+if [ -n "${QWEN4_LOOP_ADAPTER:-}" ]; then
+  LOOP_FLAGS=" --loop-adapter '${QWEN4_LOOP_ADAPTER}' --loop-t '${QWEN4_LOOP_T:-3}'"
+  [ -n "${QWEN4_LOOP_CD_OMEGA:-}" ] && LOOP_FLAGS="${LOOP_FLAGS} --loop-cd-omega '${QWEN4_LOOP_CD_OMEGA}'"
+fi
 
 # GB10 clock-latch safety warning
 if [ -f /etc/chrony/chrony.conf ] && grep -Eq '^[[:space:]]*rtcsync([[:space:]]|$)' /etc/chrony/chrony.conf; then
@@ -49,7 +54,7 @@ for idx in "${!SPARK_HOSTS[@]}"; do
       --drafter dflash2 --vram-reserve-mib '${VRAM_RESERVE_MIB}' \
       --prefill '${PREFILL_CHUNK}' --vision dynamic \
       --answer-room '${ANSWER_ROOM}' --reasoning-budget-tokens '${REASONING_BUDGET_TOKENS}' \
-      --allowed-host '*' \
+      --allowed-host '*'${LOOP_FLAGS} \
       > \$HOME/qwen4/logs/basalt_dp4.log 2>&1 < /dev/null"
   if [ "$idx" -eq 0 ]; then
     bash -c "$cmd"
