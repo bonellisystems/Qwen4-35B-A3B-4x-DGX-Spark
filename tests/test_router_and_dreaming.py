@@ -2,10 +2,16 @@
 """Property & unit tests for Qwen4-35B-A3B DGX Spark router, opt-in looping (-loop / -max), and dreaming tiers."""
 from __future__ import annotations
 
+import http.client
 import json
+import socket
 import sys
 import tempfile
+import threading
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -422,6 +428,287 @@ class TestDreamingInvariants(unittest.TestCase):
             }
         })
         self.assertEqual((p2, t2, tools_ok2, vis_ok2, ndl_ok2), (49, 51, True, True, False))
+
+
+class _DaemonServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 256
+
+
+class _MockRouterBackend(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    mode = "normal"  # normal | non_json_502 | drop_next
+    req_count = 0
+    lock = threading.Lock()
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def do_GET(self):
+        if self.path == "/health":
+            raw = b'{"status":"ok"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        self.send_response(404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_POST(self):
+        with self.lock:
+            _MockRouterBackend.req_count += 1
+            n = _MockRouterBackend.req_count
+        clen = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(clen) if clen > 0 else b"{}"
+        body = json.loads(raw.decode("utf-8"))
+
+        if self.mode == "non_json_502":
+            msg = b"<html>502 Bad Gateway</html>"
+            self.send_response(502)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(msg)))
+            self.end_headers()
+            self.wfile.write(msg)
+            return
+
+        if self.mode == "drop_next":
+            _MockRouterBackend.mode = "normal"
+            self.close_connection = True
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            self.connection.close()
+            return
+
+        if body.get("stream"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                for i in range(4):
+                    chunk = f'data: {{"choices":[{{"delta":{{"content":"tok{i} "}}}}]}}\n\n'.encode()
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+                    time.sleep(0.005)
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            return
+
+        out = json.dumps({
+            "id": f"mock-{n}",
+            "object": "chat.completion",
+            "model": body.get("model", "backend"),
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ANSWER: 42"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+        }).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(out)))
+        if n % 11 == 0:
+            self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(out)
+
+
+class TestRouterHttpDefensiveAndConcurrency(unittest.TestCase):
+    def _http(self, port: int, method: str, path: str, body: bytes | None = None, headers: dict[str, str] | None = None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request(method, path, body=body, headers=headers or {})
+            resp = conn.getresponse()
+            return resp.status, resp.read()
+        finally:
+            conn.close()
+
+    def _start_stack(self):
+        _MockRouterBackend.mode = "normal"
+        _MockRouterBackend.req_count = 0
+        b_srv = _DaemonServer(("127.0.0.1", 0), _MockRouterBackend)
+        b_port = b_srv.server_address[1]
+        threading.Thread(target=b_srv.serve_forever, daemon=True).start()
+        router = R.SparkClusterRouter(
+            backends=[f"http://127.0.0.1:{b_port}"],
+            trace_dir=None,
+            dream_state_dir=None,
+            loop_t3_backends=[f"http://127.0.0.1:{b_port}"],
+        )
+        router.check_health_all()
+        r_srv = _DaemonServer(("127.0.0.1", 0), R.make_handler(router))
+        r_port = r_srv.server_address[1]
+        threading.Thread(target=r_srv.serve_forever, daemon=True).start()
+        return b_srv, b_port, r_srv, r_port, router
+
+    def test_query_params_and_ollama_prefix_routing(self):
+        b_srv, _, r_srv, r_port, router = self._start_stack()
+        try:
+            st_m, raw_m = self._http(r_port, "GET", "/v1/models?foo=bar")
+            self.assertEqual(st_m, 200)
+            self.assertGreaterEqual(len(json.loads(raw_m)["data"]), 6)
+
+            st_cs, raw_cs = self._http(r_port, "GET", "/v1/cluster/status?foo=bar")
+            self.assertEqual(st_cs, 200)
+            self.assertEqual(json.loads(raw_cs)["model"], R.BASE_MODEL_NAME)
+
+            for model_name, expected_passes in [
+                ("ollama:qwen4-35b-a3b", 1),
+                ("ollama:qwen4-35b-a3b-auto", 1),
+                ("ollama:qwen4-35b-a3b-loop", 2),
+                ("ollama:qwen4-35b-a3b-max", 2),
+                ("ollama:qwen4-35b-a3b-loop-t3", 1),
+            ]:
+                payload = json.dumps({
+                    "model": model_name,
+                    "messages": [{"role": "user", "content": "Prove that 2+2=4"}],
+                }).encode("utf-8")
+                st, data = self._http(r_port, "POST", "/v1/chat/completions", payload, {"Content-Type": "application/json"})
+                self.assertEqual(st, 200, model_name)
+                obj = json.loads(data)
+                self.assertEqual(obj.get("qwen4_loop", {}).get("passes_executed", 1), expected_passes, model_name)
+            self.assertEqual(router.backends[0].inflight, 0)
+        finally:
+            r_srv.shutdown()
+            r_srv.server_close()
+            b_srv.shutdown()
+            b_srv.server_close()
+
+    def test_malformed_inputs_and_non_json_502_return_clean_errors(self):
+        self.assertEqual(R.extract_prefix_key({"messages": [None, {"role": "user", "content": "hi"}]}), "user:hi")
+
+        b_srv, _, r_srv, r_port, router = self._start_stack()
+        try:
+            for raw_body, hdrs in [
+                (b"{bad", {"Content-Type": "application/json"}),
+                (b"[1, 2, 3]", {"Content-Type": "application/json"}),
+                (b'{"model":"qwen4-35b-a3b-auto","messages":[null]}', {"Content-Type": "application/json"}),
+                (b"{}", {"Content-Type": "application/json", "Content-Length": "abc"}),
+                (b"{}", {"Content-Type": "application/json", "Content-Length": "-5"}),
+            ]:
+                st, data = self._http(r_port, "POST", "/v1/chat/completions", raw_body, hdrs)
+                self.assertEqual(st, 400)
+                self.assertIn("error", json.loads(data))
+
+            _MockRouterBackend.mode = "non_json_502"
+            for is_stream in (False, True):
+                payload = json.dumps({
+                    "model": "qwen4-35b-a3b-loop",
+                    "stream": is_stream,
+                    "messages": [{"role": "user", "content": "hi"}],
+                }).encode("utf-8")
+                st, data = self._http(r_port, "POST", "/v1/chat/completions", payload, {"Content-Type": "application/json"})
+                self.assertEqual(st, 502)
+                self.assertIn("error", json.loads(data))
+            self.assertEqual(router.backends[0].inflight, 0)
+        finally:
+            _MockRouterBackend.mode = "normal"
+            r_srv.shutdown()
+            r_srv.server_close()
+            b_srv.shutdown()
+            b_srv.server_close()
+
+    def test_dead_backend_returns_502_without_leaking_inflight(self):
+        # Bind and immediately close an ephemeral port so connections are reliably refused
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        dead_port = sock.getsockname()[1]
+        sock.close()
+
+        router = R.SparkClusterRouter(backends=[f"http://127.0.0.1:{dead_port}"], trace_dir=None, dream_state_dir=None)
+        r_srv = _DaemonServer(("127.0.0.1", 0), R.make_handler(router))
+        r_port = r_srv.server_address[1]
+        threading.Thread(target=r_srv.serve_forever, daemon=True).start()
+        try:
+            for model_name in ("qwen4-35b-a3b", "qwen4-35b-a3b-loop"):
+                for is_stream in (False, True):
+                    payload = json.dumps({
+                        "model": model_name,
+                        "stream": is_stream,
+                        "messages": [{"role": "user", "content": "hi"}],
+                    }).encode("utf-8")
+                    st, data = self._http(r_port, "POST", "/v1/chat/completions", payload, {"Content-Type": "application/json"})
+                    self.assertEqual(st, 502)
+                    self.assertIn("error", json.loads(data))
+            self.assertEqual(router.backends[0].inflight, 0)
+        finally:
+            r_srv.shutdown()
+            r_srv.server_close()
+
+    def test_keepalive_pool_disconnect_isolation_retry_and_concurrency(self):
+        b_srv, _, r_srv, r_port, router = self._start_stack()
+        try:
+            # Abrupt client disconnect mid-SSE stream must not leak bytes to subsequent requests
+            s = socket.create_connection(("127.0.0.1", r_port), timeout=5)
+            body_b = b'{"model":"qwen4-35b-a3b","stream":true,"messages":[{"role":"user","content":"a"}]}'
+            req_bytes = (
+                f"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                f"Content-Type: application/json\r\nContent-Length: {len(body_b)}\r\n\r\n".encode("utf-8")
+                + body_b
+            )
+            s.sendall(req_bytes)
+            _ = s.recv(128)
+            s.close()
+            time.sleep(0.03)
+
+            for _ in range(5):
+                st, data = self._http(
+                    r_port,
+                    "POST",
+                    "/v1/chat/completions",
+                    json.dumps({"model": "qwen4-35b-a3b", "messages": [{"role": "user", "content": "hi"}]}).encode("utf-8"),
+                    {"Content-Type": "application/json"},
+                )
+                self.assertEqual(st, 200)
+                self.assertEqual(json.loads(data)["choices"][0]["message"]["content"], "ANSWER: 42")
+
+            # 64-thread concurrency stress against keep-alive pool
+            def _one(i: int) -> bool:
+                st, d = self._http(
+                    r_port,
+                    "POST",
+                    "/v1/chat/completions",
+                    json.dumps({"model": "qwen4-35b-a3b", "messages": [{"role": "user", "content": f"q{i}"}]}).encode("utf-8"),
+                    {"Content-Type": "application/json"},
+                )
+                return st == 200 and json.loads(d)["choices"][0]["message"]["content"] == "ANSWER: 42"
+
+            self.assertTrue(_one(-1))
+            with ThreadPoolExecutor(max_workers=64) as ex:
+                futs = [ex.submit(_one, i) for i in range(192)]
+                self.assertTrue(all(f.result() for f in as_completed(futs)))
+
+            # Pooled keep-alive retry when upstream closes an idle pooled socket:
+            # first ensure at least one reusable connection is in the pool, then drop the next request once
+            st_w, _ = self._http(
+                r_port,
+                "POST",
+                "/v1/chat/completions",
+                json.dumps({"model": "qwen4-35b-a3b", "messages": [{"role": "user", "content": "warm_pool"}]}).encode("utf-8"),
+                {"Content-Type": "application/json"},
+            )
+            self.assertEqual(st_w, 200)
+            _MockRouterBackend.mode = "drop_next"
+            st_r, _ = self._http(
+                r_port,
+                "POST",
+                "/v1/chat/completions",
+                json.dumps({"model": "qwen4-35b-a3b", "messages": [{"role": "user", "content": "retry_pooled"}]}).encode("utf-8"),
+                {"Content-Type": "application/json"},
+            )
+            self.assertEqual(st_r, 200)
+            self.assertEqual(router.backends[0].inflight, 0)
+        finally:
+            _MockRouterBackend.mode = "normal"
+            r_srv.shutdown()
+            r_srv.server_close()
+            b_srv.shutdown()
+            b_srv.server_close()
 
 
 if __name__ == "__main__":

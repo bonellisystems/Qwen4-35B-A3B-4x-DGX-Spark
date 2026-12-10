@@ -24,6 +24,7 @@ import hashlib
 import http.client
 import json
 import os
+import queue
 import re
 import threading
 import time
@@ -350,6 +351,8 @@ def extract_prefix_key(payload: dict[str, Any]) -> str:
         return str(payload.get("prompt", ""))[:512]
     parts: list[str] = []
     for m in msgs[:2]:
+        if not isinstance(m, dict):
+            continue
         role = str(m.get("role", ""))
         content = m.get("content", "")
         if isinstance(content, list):
@@ -361,20 +364,27 @@ def extract_prefix_key(payload: dict[str, Any]) -> str:
     return "|".join(parts)
 
 
+def _normalize_model_name(model: Any) -> str:
+    m = str(model or "").strip()
+    if m.startswith("ollama:"):
+        m = m[len("ollama:"):]
+    return m
+
+
 def is_max_iq_requested(payload: dict[str, Any], headers: Any) -> bool:
     """Return True if max-intelligence mode (Pass 1 thinking + Pass 2 verified loop, >=2048 budget) is requested."""
-    model = str(payload.get("model", ""))
+    model = _normalize_model_name(payload.get("model", ""))
     return model.endswith("-max") or model == MAX_MODEL_NAME
 
 
 def is_auto_requested(payload: dict[str, Any]) -> bool:
-    model = str(payload.get("model", ""))
+    model = _normalize_model_name(payload.get("model", ""))
     return model.endswith("-auto") or model == AUTO_MODEL_NAME
 
 
 def requested_neural_loop_tier(payload: dict[str, Any], headers: Any) -> int:
     """Return 2 or 3 if explicit neural loop alias (`-loop-t2` / `-loop-t3`) or header is requested, else 0."""
-    model = str(payload.get("model", ""))
+    model = _normalize_model_name(payload.get("model", ""))
     if model.endswith("-loop-t3") or model == LOOP_T3_MODEL_NAME:
         return 3
     if model.endswith("-loop-t2") or model == LOOP_T2_MODEL_NAME:
@@ -388,7 +398,7 @@ def requested_neural_loop_tier(payload: dict[str, Any], headers: Any) -> int:
 
 def requested_best_of_n(payload: dict[str, Any], headers: Any) -> int:
     """Return N in 2..4 if parallel Best-of-N consensus is requested, else 1."""
-    model = str(payload.get("model", ""))
+    model = _normalize_model_name(payload.get("model", ""))
     hdr_val = None
     if headers is not None:
         hdr_val = headers.get("X-Qwen4-Best-Of-N") or headers.get("x-qwen4-best-of-n")
@@ -472,7 +482,7 @@ def extract_canonical_short_answer(text: str) -> str | None:
 
 def is_loop_requested(payload: dict[str, Any], headers: Any) -> int:
     """Return effective loop depth (1 = untouched fast path, 2 = opt-in verification loop)."""
-    model = str(payload.get("model", ""))
+    model = _normalize_model_name(payload.get("model", ""))
     if model.endswith("-loop-t2") or model.endswith("-loop-t3") or model.endswith("-best3") or model.endswith("-auto"):
         return 1
     hdr_val = None
@@ -668,14 +678,128 @@ class SparkClusterRouter:
             pass
 
 
-def _post_json(url: str, body: dict[str, Any], timeout: float = BACKEND_HTTP_TIMEOUT) -> tuple[int, bytes, dict[str, str]]:
-    data = json.dumps(body).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+class _KeepAlivePool:
+    """Lock-free LIFO HTTP/1.1 keep-alive connection pool per (host, port) for high concurrency."""
+
+    def __init__(self, max_per_host: int = 192):
+        self._max = max_per_host
+        self._lock = threading.Lock()
+        self._pools: dict[tuple[str, int], queue.LifoQueue[http.client.HTTPConnection]] = {}
+
+    def _bucket(self, host: str, port: int) -> queue.LifoQueue[http.client.HTTPConnection]:
+        key = (host, port)
+        with self._lock:
+            q = self._pools.get(key)
+            if q is None:
+                q = queue.LifoQueue(maxsize=self._max)
+                self._pools[key] = q
+            return q
+
+    def acquire(self, host: str, port: int, timeout: float) -> http.client.HTTPConnection:
+        q = self._bucket(host, port)
+        while True:
+            try:
+                conn = q.get_nowait()
+            except queue.Empty:
+                return http.client.HTTPConnection(host, port, timeout=timeout)
+            # Drop stale or half-closed connections before issuing a request
+            if conn.sock is not None:
+                conn.timeout = timeout
+                return conn
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def release(self, host: str, port: int, conn: http.client.HTTPConnection, reusable: bool) -> None:
+        if not reusable or conn.sock is None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return
+        q = self._bucket(host, port)
+        try:
+            q.put_nowait(conn)
+        except queue.Full:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+_CONN_POOL = _KeepAlivePool()
+
+
+def _http_request(
+    method: str,
+    host: str,
+    port: int,
+    path: str,
+    body: bytes | None,
+    headers: dict[str, str],
+    timeout: float,
+) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse]:
+    """Issue an HTTP/1.1 request over a pooled keep-alive connection, retrying once if a pooled socket closed."""
+    hdrs = dict(headers)
+    hdrs.setdefault("Connection", "keep-alive")
+    for attempt in range(2):
+        conn = _CONN_POOL.acquire(host, port, timeout)
+        reused = conn.sock is not None
+        try:
+            conn.request(method, path, body=body, headers=hdrs)
+            resp = conn.getresponse()
+            return conn, resp
+        except Exception as exc:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            if (
+                attempt == 0
+                and reused
+                and isinstance(exc, (http.client.RemoteDisconnected, http.client.BadStatusLine, BrokenPipeError, ConnectionResetError))
+            ):
+                continue
+            raise
+    raise RuntimeError("unreachable")
+
+
+def _parse_json_or_error(raw: bytes, status: int) -> dict[str, Any]:
+    text = raw.decode("utf-8", "replace")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, resp.read(), dict(resp.headers.items())
-    except urllib.error.HTTPError as e:
-        return e.code, e.read(), dict(e.headers.items())
+        obj = json.loads(text)
+        if isinstance(obj, dict):
+            return obj
+        return {"error": obj}
+    except Exception:
+        return {"error": f"upstream returned HTTP {status} non-JSON response", "detail": text[:512]}
+
+
+def _post_json(url: str, body: dict[str, Any], timeout: float = BACKEND_HTTP_TIMEOUT) -> tuple[int, bytes, dict[str, str]]:
+    parsed = urllib.parse.urlparse(url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+    data = json.dumps(body).encode("utf-8")
+    conn, resp = _http_request(
+        "POST",
+        host,
+        port,
+        path,
+        data,
+        {"Content-Type": "application/json"},
+        timeout,
+    )
+    reusable = False
+    try:
+        raw = resp.read()
+        reusable = not resp.will_close
+        return resp.status, raw, dict(resp.headers.items())
+    finally:
+        _CONN_POOL.release(host, port, conn, reusable)
 
 
 def _normalize_backend_body(payload: dict[str, Any]) -> dict[str, Any]:
@@ -962,11 +1086,19 @@ def run_recurrent_loop(
     """Execute opt-in d=2 recurrent verification & refinement loop on a single KV-hot Spark."""
     t0 = time.perf_counter()
     p1_body = _build_pass1_body(orig_payload)
-    status1, raw1, _ = _post_json(f"{backend.url}/v1/chat/completions", p1_body)
+    try:
+        status1, raw1, _ = _post_json(f"{backend.url}/v1/chat/completions", p1_body)
+    except Exception as exc:
+        return 502, {"error": f"upstream error: {exc}", "backend": backend.name}
     if status1 != 200:
-        return status1, json.loads(raw1.decode("utf-8", "replace"))
+        return status1, _parse_json_or_error(raw1, status1)
 
-    resp1 = json.loads(raw1.decode("utf-8", "replace"))
+    try:
+        resp1 = json.loads(raw1.decode("utf-8", "replace"))
+        if not isinstance(resp1, dict):
+            return 502, {"error": "upstream returned non-object JSON", "backend": backend.name}
+    except Exception:
+        return 502, {"error": "upstream returned invalid JSON", "backend": backend.name}
     choice1 = (resp1.get("choices") or [{}])[0]
     msg1 = choice1.get("message") or {}
     content1 = msg1.get("content") or ""
@@ -988,14 +1120,24 @@ def run_recurrent_loop(
 
     # Pass 2: KV-cache-hot recurrent verification & refinement on the exact same Spark
     p2_body = _build_pass2_body(orig_payload, content1, reasoning1)
-    status2, raw2, _ = _post_json(f"{backend.url}/v1/chat/completions", p2_body)
+    try:
+        status2, raw2, _ = _post_json(f"{backend.url}/v1/chat/completions", p2_body)
+    except Exception:
+        status2, raw2 = 502, b""
     if status2 != 200:
         # Fail-safe: never degrade below Pass 1 if Pass 2 errors
         resp1["model"] = orig_payload.get("model") or LOOP_MODEL_NAME
         resp1["qwen4_loop"] = {"depth_requested": loop_depth, "passes_executed": 1, "fallback": True, "backend": backend.name}
         return 200, resp1
 
-    resp2 = json.loads(raw2.decode("utf-8", "replace"))
+    try:
+        resp2 = json.loads(raw2.decode("utf-8", "replace"))
+        if not isinstance(resp2, dict):
+            raise ValueError("non-object")
+    except Exception:
+        resp1["model"] = orig_payload.get("model") or LOOP_MODEL_NAME
+        resp1["qwen4_loop"] = {"depth_requested": loop_depth, "passes_executed": 1, "fallback": True, "backend": backend.name}
+        return 200, resp1
     choice2 = (resp2.get("choices") or [{}])[0]
     msg2 = choice2.get("message") or {}
     content2 = (msg2.get("content") or "").strip()
@@ -1034,11 +1176,17 @@ def run_recurrent_loop(
             p3_body["chat_template_kwargs"] = {**orig_ctk, "enable_thinking": True, "reasoning_effort": "low"}
             p3_body["reasoning_budget_tokens"] = 384
             p3_body["max_tokens"] = max(int(orig_payload.get("max_tokens") or 512) * 2, 2048)
-            status3, raw3, _ = _post_json(f"{backend.url}/v1/chat/completions", p3_body)
+            try:
+                status3, raw3, _ = _post_json(f"{backend.url}/v1/chat/completions", p3_body)
+            except Exception:
+                status3, raw3 = 502, b""
             if status3 == 200:
                 passes_executed = 3
-                resp3 = json.loads(raw3.decode("utf-8", "replace"))
-                choice3 = (resp3.get("choices") or [{}])[0]
+                try:
+                    resp3 = json.loads(raw3.decode("utf-8", "replace"))
+                except Exception:
+                    resp3 = {}
+                choice3 = (resp3.get("choices") or [{}])[0] if isinstance(resp3, dict) else {}
                 msg3 = choice3.get("message") or {}
                 content3 = (msg3.get("content") or "").strip()
                 finish3 = choice3.get("finish_reason")
@@ -1102,10 +1250,11 @@ def make_handler(router: SparkClusterRouter):
             self.wfile.write(raw)
 
         def do_GET(self) -> None:
-            if self.path == "/health":
+            req_path = self.path.split("?", 1)[0]
+            if req_path == "/health":
                 self._send_json(200, {"status": "ok", "backends": len(router.backends)})
                 return
-            if self.path == "/v1/models":
+            if req_path == "/v1/models":
                 now = int(time.time())
                 models = [
                     {"id": BASE_MODEL_NAME, "object": "model", "created": now, "owned_by": "bonellisystems", "loop_depth": 1},
@@ -1121,7 +1270,7 @@ def make_handler(router: SparkClusterRouter):
                     models.append({"id": LOOP_T3_MODEL_NAME, "object": "model", "created": now, "owned_by": "bonellisystems", "neural_loop": 3})
                 self._send_json(200, {"object": "list", "data": models})
                 return
-            if self.path == "/v1/cluster/status":
+            if req_path == "/v1/cluster/status":
                 health = router.check_health_all()
                 with router.lock:
                     st = dict(router.stats)
@@ -1138,16 +1287,25 @@ def make_handler(router: SparkClusterRouter):
             self._send_json(404, {"error": f"not found: {self.path}"})
 
         def do_POST(self) -> None:
-            clen = int(self.headers.get("Content-Length") or 0)
+            req_path = self.path.split("?", 1)[0]
+            raw_clen = self.headers.get("Content-Length")
+            try:
+                clen = int(raw_clen) if raw_clen is not None and str(raw_clen).strip() != "" else 0
+            except (TypeError, ValueError):
+                self._send_json(400, {"error": "invalid Content-Length"})
+                return
+            if clen < 0:
+                self._send_json(400, {"error": "invalid Content-Length"})
+                return
             raw_body = self.rfile.read(clen) if clen > 0 else b"{}"
 
-            if self.path == "/v1/dream/reload":
+            if req_path == "/v1/dream/reload":
                 res = router.reload_dream_state()
                 self._send_json(200, res)
                 return
 
-            if self.path not in ("/v1/chat/completions", "/v1/completions", "/v1/messages"):
-                self._send_json(404, {"error": f"unsupported endpoint: {self.path}"})
+            if req_path not in ("/v1/chat/completions", "/v1/completions", "/v1/messages"):
+                self._send_json(404, {"error": f"unsupported endpoint: {req_path}"})
                 return
 
             try:
@@ -1155,12 +1313,20 @@ def make_handler(router: SparkClusterRouter):
             except Exception as exc:
                 self._send_json(400, {"error": f"invalid JSON: {exc}"})
                 return
+            if not isinstance(payload, dict):
+                self._send_json(400, {"error": "JSON body must be an object"})
+                return
+            msgs = payload.get("messages")
+            if msgs is not None:
+                if not isinstance(msgs, list) or any(not isinstance(m, dict) for m in msgs):
+                    self._send_json(400, {"error": "messages must be a list of objects"})
+                    return
 
             prefix_key = extract_prefix_key(payload)
             stream = bool(payload.get("stream", False))
 
             # Parallel Best-of-N trajectory consensus (non-streaming chat completions)
-            best_n = requested_best_of_n(payload, self.headers) if self.path == "/v1/chat/completions" else 1
+            best_n = requested_best_of_n(payload, self.headers) if req_path == "/v1/chat/completions" else 1
             if best_n >= 2 and not stream and not has_multimodal_content(payload):
                 with router.lock:
                     router.stats["best_of_n_requests"] += 1
@@ -1171,7 +1337,7 @@ def make_handler(router: SparkClusterRouter):
             # Task-adaptive auto routing and optional co-resident neural loop backend selection
             target_pool: list[BackendState] | None = None
             auto_route = ""
-            if self.path == "/v1/chat/completions":
+            if req_path == "/v1/chat/completions":
                 neural_t = requested_neural_loop_tier(payload, self.headers)
                 if neural_t == 3 and router.loop_t3_backends:
                     target_pool = router.loop_t3_backends
@@ -1189,7 +1355,7 @@ def make_handler(router: SparkClusterRouter):
                         with router.lock:
                             router.stats["neural_loop_requests"] += 1
 
-            loop_depth = is_loop_requested(payload, self.headers) if (self.path == "/v1/chat/completions" and target_pool is None) else 1
+            loop_depth = is_loop_requested(payload, self.headers) if (req_path == "/v1/chat/completions" and target_pool is None) else 1
             backend = router.select_backend(prefix_key, pool=target_pool)
             t0 = time.perf_counter()
             ok = False
@@ -1200,11 +1366,21 @@ def make_handler(router: SparkClusterRouter):
                     if stream:
                         # Pass 1 buffered (fast ~1.2s at 170+ tok/s), then Pass 2 streamed live token-by-token!
                         p1_body = _build_pass1_body(payload)
-                        status1, raw1, _ = _post_json(f"{backend.url}/v1/chat/completions", p1_body)
-                        if status1 != 200:
-                            self._send_json(status1, json.loads(raw1.decode("utf-8", "replace")))
+                        try:
+                            status1, raw1, _ = _post_json(f"{backend.url}/v1/chat/completions", p1_body)
+                        except Exception as exc:
+                            self._send_json(502, {"error": f"upstream error: {exc}", "backend": backend.name})
                             return
-                        resp1 = json.loads(raw1.decode("utf-8", "replace"))
+                        if status1 != 200:
+                            self._send_json(status1, _parse_json_or_error(raw1, status1))
+                            return
+                        try:
+                            resp1 = json.loads(raw1.decode("utf-8", "replace"))
+                            if not isinstance(resp1, dict):
+                                raise ValueError("non-object")
+                        except Exception:
+                            self._send_json(502, {"error": "upstream returned invalid JSON", "backend": backend.name})
+                            return
                         msg1 = ((resp1.get("choices") or [{}])[0]).get("message") or {}
                         content1 = msg1.get("content") or ""
                         reasoning1 = msg1.get("reasoning_content") or msg1.get("reasoning") or ""
@@ -1233,22 +1409,38 @@ def make_handler(router: SparkClusterRouter):
                         if payload.get("stream_options"):
                             p2_body["stream_options"] = payload["stream_options"]
                         p2_bytes = json.dumps(p2_body).encode("utf-8")
-                        conn = http.client.HTTPConnection(backend.parsed.hostname, backend.parsed.port or 80, timeout=BACKEND_HTTP_TIMEOUT)
-                        conn.request("POST", "/v1/chat/completions", body=p2_bytes, headers={"Content-Type": "application/json", "Connection": "close"})
-                        upstream = conn.getresponse()
-                        ok = upstream.status == 200
-                        self.send_response(upstream.status)
-                        self.send_header("Content-Type", upstream.getheader("Content-Type") or "text/event-stream")
-                        self.send_header("Cache-Control", "no-cache")
-                        self.send_header("Connection", "close")
-                        self.end_headers()
-                        while True:
-                            chunk = upstream.read(4096)
-                            if not chunk:
-                                break
-                            self.wfile.write(chunk)
-                            self.wfile.flush()
-                        conn.close()
+                        b_host = backend.parsed.hostname or "127.0.0.1"
+                        b_port = backend.parsed.port or 80
+                        try:
+                            conn, upstream = _http_request(
+                                "POST",
+                                b_host,
+                                b_port,
+                                "/v1/chat/completions",
+                                p2_bytes,
+                                {"Content-Type": "application/json", "Connection": "keep-alive"},
+                                BACKEND_HTTP_TIMEOUT,
+                            )
+                        except Exception as exc:
+                            self._send_json(502, {"error": f"upstream error: {exc}", "backend": backend.name})
+                            return
+                        reusable = False
+                        try:
+                            ok = upstream.status == 200
+                            self.send_response(upstream.status)
+                            self.send_header("Content-Type", upstream.getheader("Content-Type") or "text/event-stream")
+                            self.send_header("Cache-Control", "no-cache")
+                            self.send_header("Connection", "close")
+                            self.end_headers()
+                            while True:
+                                chunk = upstream.read(4096)
+                                if not chunk:
+                                    break
+                                self.wfile.write(chunk)
+                                self.wfile.flush()
+                            reusable = not upstream.will_close
+                        finally:
+                            _CONN_POOL.release(b_host, b_port, conn, reusable)
                         if ok:
                             router.record_trace({
                                 "ts": time.time(),
@@ -1262,7 +1454,11 @@ def make_handler(router: SparkClusterRouter):
                             })
                         return
 
-                    code, resp_obj = run_recurrent_loop(router, backend, payload, loop_depth)
+                    try:
+                        code, resp_obj = run_recurrent_loop(router, backend, payload, loop_depth)
+                    except Exception as exc:
+                        self._send_json(502, {"error": f"upstream error: {exc}", "backend": backend.name})
+                        return
                     ok = code == 200
                     self._send_json(code, resp_obj)
                     if ok:
@@ -1282,37 +1478,55 @@ def make_handler(router: SparkClusterRouter):
                 # Fast path: d=1 zero-overhead streaming or non-streaming passthrough (OpenAI & Anthropic /v1/messages)
                 with router.lock:
                     router.stats["d1_requests"] += 1
-                    if self.path == "/v1/messages":
+                    if req_path == "/v1/messages":
                         router.stats["anthropic_requests"] += 1
                 fwd = _normalize_backend_body(payload)
                 fwd_bytes = json.dumps(fwd).encode("utf-8")
-                fwd_headers = {"Content-Type": "application/json", "Connection": "close"}
-                if self.path == "/v1/messages":
+                fwd_headers = {"Content-Type": "application/json", "Connection": "keep-alive"}
+                if req_path == "/v1/messages":
                     for hk in ("anthropic-version", "anthropic-beta", "x-api-key"):
                         hv = self.headers.get(hk)
                         if hv:
                             fwd_headers[hk] = hv
 
-                conn = http.client.HTTPConnection(backend.parsed.hostname, backend.parsed.port or 80, timeout=BACKEND_HTTP_TIMEOUT)
-                conn.request("POST", self.path, body=fwd_bytes, headers=fwd_headers)
-                upstream = conn.getresponse()
-                ok = upstream.status == 200
-                if stream:
-                    self.send_response(upstream.status)
-                    self.send_header("Content-Type", upstream.getheader("Content-Type") or "text/event-stream")
-                    self.send_header("Cache-Control", "no-cache")
-                    self.send_header("Connection", "close")
-                    self.end_headers()
-                    while True:
-                        chunk = upstream.read(4096)
-                        if not chunk:
-                            break
-                        self.wfile.write(chunk)
-                        self.wfile.flush()
-                    conn.close()
-                else:
-                    body = upstream.read()
-                    conn.close()
+                b_host = backend.parsed.hostname or "127.0.0.1"
+                b_port = backend.parsed.port or 80
+                try:
+                    conn, upstream = _http_request(
+                        "POST",
+                        b_host,
+                        b_port,
+                        req_path,
+                        fwd_bytes,
+                        fwd_headers,
+                        BACKEND_HTTP_TIMEOUT,
+                    )
+                except Exception as exc:
+                    self._send_json(502, {"error": f"upstream error: {exc}", "backend": backend.name})
+                    return
+                reusable = False
+                body = b""
+                try:
+                    ok = upstream.status == 200
+                    if stream:
+                        self.send_response(upstream.status)
+                        self.send_header("Content-Type", upstream.getheader("Content-Type") or "text/event-stream")
+                        self.send_header("Cache-Control", "no-cache")
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        while True:
+                            chunk = upstream.read(4096)
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                            self.wfile.flush()
+                        reusable = not upstream.will_close
+                    else:
+                        body = upstream.read()
+                        reusable = not upstream.will_close
+                finally:
+                    _CONN_POOL.release(b_host, b_port, conn, reusable)
+                if not stream:
                     self.send_response(upstream.status)
                     self.send_header("Content-Type", upstream.getheader("Content-Type") or "application/json")
                     self.send_header("Content-Length", str(len(body)))
@@ -1362,7 +1576,11 @@ def main() -> int:
         loop_t3_backends=loop_t3,
     )
     router.check_health_all()
-    srv = ThreadingHTTPServer((args.host, args.port), make_handler(router))
+    class _RouterHTTPServer(ThreadingHTTPServer):
+        request_queue_size = 256
+        daemon_threads = True
+
+    srv = _RouterHTTPServer((args.host, args.port), make_handler(router))
     print(f"qwen4_router listening on http://{args.host}:{args.port} -> {len(backends)} backend(s): {backends}", flush=True)
     print(f"  d=1 (zero-overhead): {BASE_MODEL_NAME}", flush=True)
     print(f"  d=2 (opt-in loop)  : {LOOP_MODEL_NAME}", flush=True)
