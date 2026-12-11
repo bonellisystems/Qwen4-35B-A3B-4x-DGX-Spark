@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Build native Arm64 sm_121 Basalt for NVIDIA DGX Spark (GB10, 273 GB/s),
 # applying our lossless GB10 DP=1 kernel patch (patches/basalt-gb10-dp1-opt.patch)
-# and selective cubit v5 SM121a SASS optimization.
+# and selective cubit v6 SM121a SASS optimization.
 #
-# Complete cubit v5 TU bisect on sm_121a:
-#   - All CUDA TUs compiled with cubit v5 strict -T (0 excluded TUs; QMMA/OMMA :S08,
-#     IMMA :S08 with 26-cycle RAW guard + IMMA_STRIP_NOP=0 + IMMA_SHADOW=0, HMMA :S15).
+# Complete cubit v6 TU policy on sm_121a:
+#   - All CUDA TUs compiled with cubit v6 strict -T (0 excluded TUs; QMMA/OMMA :S08,
+#     IMMA :S08 with 26-cycle RAW guard + IMMA_STRIP_NOP=0 + IMMA_SHADOW=0,
+#     HMMA :S09 with 29-cycle RAW guard + HMMA_STRIP_NOP=0 + HMMA_SHADOW=0,
+#     opt-in Pass 3C=0).
 set -euo pipefail
 
 ALLOW_STOCK_FALLBACK="${ALLOW_STOCK_FALLBACK:-0}"
@@ -31,7 +33,7 @@ fi
 CUBIT_NVCC="${CUBIT_NVCC:-}"
 STOCK_NVCC="${STOCK_NVCC:-/usr/local/cuda/bin/nvcc}"
 BUILD_TESTING="${BUILD_TESTING:-ON}"
-PARITY_TARGETS="${PARITY_TARGETS:-moe_ffn_parity qsa_dec_fused_parity mid_chain_parity q80_vhead_parity qsa_dec_attn_parity qsa_seg_parity qsa_verify_attn_parity qsa_prompt_attn_parity i8_gemm_epilogue_test gdn_chunk_parity bf16_gemv_parity q8_gemm_test prefill_fp4_test prefill_hc_up_mix_test}"
+PARITY_TARGETS="${PARITY_TARGETS:-moe_ffn_parity qsa_dec_fused_parity mid_chain_parity q80_vhead_parity qsa_dec_attn_parity qsa_seg_parity qsa_verify_attn_parity qsa_prompt_attn_parity i8_gemm_epilogue_test gdn_chunk_parity bf16_gemv_parity q8_gemm_test prefill_fp4_test prefill_hc_up_mix_test q8_moe_prefill_test}"
 JOBS="${JOBS:-12}"
 
 if [ ! -d "$BASALT_DIR" ]; then
@@ -72,15 +74,18 @@ cmake --build build --target basalt basalt-bench basalt-probe basalt-vision $TES
 cp build/bin/basalt bin/basalt.dp1_ptxas
 
 if [ -n "$CUBIT_NVCC" ] && [ -x "$CUBIT_NVCC" ]; then
-  echo "=== 2. Building cubit v5 SM121a SASS-optimized Basalt (QMMA/OMMA=8, IMMA=8, HMMA=15) ==="
+  echo "=== 2. Building cubit v6 SM121a SASS-optimized Basalt (QMMA/OMMA=8, IMMA=8, HMMA=9, PASS3C=0) ==="
   export CUBIT_OPT_FILTER="${CUBIT_OPT_FILTER:-}"
   export CUBIT_OPT_MMA_STALL="${CUBIT_OPT_MMA_STALL:-8}"
-  export CUBIT_OPT_HMMA_STALL="${CUBIT_OPT_HMMA_STALL:-15}"
+  export CUBIT_OPT_HMMA_STALL="${CUBIT_OPT_HMMA_STALL:-9}"
+  export CUBIT_OPT_HMMA_STRIP_NOP="${CUBIT_OPT_HMMA_STRIP_NOP:-0}"
+  export CUBIT_OPT_HMMA_SHADOW="${CUBIT_OPT_HMMA_SHADOW:-0}"
   export CUBIT_OPT_IMMA_STALL="${CUBIT_OPT_IMMA_STALL:-8}"
   export CUBIT_OPT_IMMA_STRIP_NOP="${CUBIT_OPT_IMMA_STRIP_NOP:-0}"
   export CUBIT_OPT_IMMA_SHADOW="${CUBIT_OPT_IMMA_SHADOW:-0}"
   export CUBIT_OPT_ELIM_PLOP3="${CUBIT_OPT_ELIM_PLOP3:-0}"
-  CUBIT_ENV_STR="CUBIT_NVCC=$CUBIT_NVCC|FILTER=$CUBIT_OPT_FILTER|MMA=$CUBIT_OPT_MMA_STALL|HMMA=$CUBIT_OPT_HMMA_STALL|IMMA=$CUBIT_OPT_IMMA_STALL|IMMA_NOP=$CUBIT_OPT_IMMA_STRIP_NOP|IMMA_SHD=$CUBIT_OPT_IMMA_SHADOW|PLOP3=$CUBIT_OPT_ELIM_PLOP3"
+  export CUBIT_OPT_PASS3C="${CUBIT_OPT_PASS3C:-0}"
+  CUBIT_ENV_STR="CUBIT_NVCC=$CUBIT_NVCC|FILTER=$CUBIT_OPT_FILTER|MMA=$CUBIT_OPT_MMA_STALL|HMMA=$CUBIT_OPT_HMMA_STALL|HMMA_NOP=$CUBIT_OPT_HMMA_STRIP_NOP|HMMA_SHD=$CUBIT_OPT_HMMA_SHADOW|IMMA=$CUBIT_OPT_IMMA_STALL|IMMA_NOP=$CUBIT_OPT_IMMA_STRIP_NOP|IMMA_SHD=$CUBIT_OPT_IMMA_SHADOW|PLOP3=$CUBIT_OPT_ELIM_PLOP3|PASS3C=$CUBIT_OPT_PASS3C"
   mkdir -p build-cubit/bin
   if [ -d build-cubit/CMakeFiles ]; then
     if [ ! -f build-cubit/.cubit_env.stamp ] || [ "$(cat build-cubit/.cubit_env.stamp)" != "$CUBIT_ENV_STR" ]; then
@@ -102,7 +107,7 @@ if [ -n "$CUBIT_NVCC" ] && [ -x "$CUBIT_NVCC" ]; then
   [ -f bin/basalt-bench ] && cp bin/basalt-bench build-cubit/bin/basalt-bench
   cp build-cubit/bin/basalt bin/basalt.spark_dp1_opt
   cp build-cubit/bin/basalt bin/basalt.cubit_v2
-  echo "Built: $BASALT_DIR/bin/basalt.spark_dp1_opt (GB10 DP=1 lossless decode+prefill patch + cubit v5 full-TU)"
+  echo "Built: $BASALT_DIR/bin/basalt.spark_dp1_opt (GB10 DP=1 lossless decode+prefill patch + cubit v6 full-TU)"
 elif [ "$ALLOW_STOCK_FALLBACK" = "1" ]; then
   echo "[WARN] cubit nvcc not found; --allow-stock-fallback enabled, copying stock build to bin/basalt.spark_dp1_opt" >&2
   cp build/bin/basalt bin/basalt.spark_dp1_opt
