@@ -61,6 +61,19 @@ class TestRouterInvariants(unittest.TestCase):
         for b in (b1, b2, b3):
             router.release_backend(b, True, 10.0)
 
+    def test_256_concurrent_dp4_lanes_balance_at_64_per_spark(self):
+        for n_sparks, total in ((1, 64), (2, 128), (4, 256)):
+            r = R.SparkClusterRouter([f"http://s{i+1}:8091" for i in range(n_sparks)])
+            picked = [r.select_backend(f"voxel-race lane {lane}") for lane in range(1, total + 1)]
+            self.assertEqual([b.inflight for b in r.backends], [64] * n_sparks)
+            for b in picked:
+                r.release_backend(b, True, 10.0)
+            # Even worst-case identical prefix key must cap cleanly at 64 per Spark
+            same_picked = [r.select_backend("same-prefix") for _ in range(total)]
+            self.assertEqual([b.inflight for b in r.backends], [64] * n_sparks)
+            for b in same_picked:
+                r.release_backend(b, True, 10.0)
+
     def test_loop_depth_and_max_iq_opt_in_invariants(self):
         # Default alias MUST be d=1 (zero overhead)
         self.assertEqual(R.is_loop_requested({"model": "qwen4-35b-a3b"}, {}), 1)
@@ -642,6 +655,7 @@ class TestRouterHttpDefensiveAndConcurrency(unittest.TestCase):
 
     def test_keepalive_pool_disconnect_isolation_retry_and_concurrency(self):
         b_srv, _, r_srv, r_port, router = self._start_stack()
+        self.assertTrue(R.make_handler(router).disable_nagle_algorithm)
         try:
             # Abrupt client disconnect mid-SSE stream must not leak bytes to subsequent requests
             s = socket.create_connection(("127.0.0.1", r_port), timeout=5)

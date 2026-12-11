@@ -637,7 +637,12 @@ class SparkClusterRouter:
                 preferred = target_pool[h_idx]
                 min_inf = min(b.inflight for b in healthy)
                 # Keep strong KV cache affinity unless preferred has >= 2 more in-flight streams than idle peers
-                if preferred.healthy and preferred.inflight <= min_inf + 1:
+                # or preferred has already reached Basalt's 64-slot limit while another Spark has a free slot.
+                if (
+                    preferred.healthy
+                    and preferred.inflight <= min_inf + 1
+                    and (preferred.inflight < 64 or preferred.inflight == min_inf)
+                ):
                     chosen = preferred
                 else:
                     chosen = min(healthy, key=lambda b: (b.inflight, b.total_requests))
@@ -681,7 +686,7 @@ class SparkClusterRouter:
 class _KeepAlivePool:
     """Lock-free LIFO HTTP/1.1 keep-alive connection pool per (host, port) for high concurrency."""
 
-    def __init__(self, max_per_host: int = 192):
+    def __init__(self, max_per_host: int = 256):
         self._max = max_per_host
         self._lock = threading.Lock()
         self._pools: dict[tuple[str, int], queue.LifoQueue[http.client.HTTPConnection]] = {}
@@ -1237,6 +1242,7 @@ def run_recurrent_loop(
 def make_handler(router: SparkClusterRouter):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        disable_nagle_algorithm = True
 
         def log_message(self, fmt: str, *args: Any) -> None:
             pass
@@ -1577,8 +1583,9 @@ def main() -> int:
     )
     router.check_health_all()
     class _RouterHTTPServer(ThreadingHTTPServer):
-        request_queue_size = 256
+        request_queue_size = 512
         daemon_threads = True
+        allow_reuse_address = True
 
     srv = _RouterHTTPServer((args.host, args.port), make_handler(router))
     print(f"qwen4_router listening on http://{args.host}:{args.port} -> {len(backends)} backend(s): {backends}", flush=True)
