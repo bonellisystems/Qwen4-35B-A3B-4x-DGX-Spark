@@ -49,11 +49,11 @@ With optional Python orchestrator delegation for multi-pass `-loop`/`-max`/`-bes
 ### 1. Live Basalt Compatibility (`tool_audit.py`)
 - **`5/5` (100%) PASS**: Multi-turn sequential tools (`lookup_user -> get_order -> issue_refund`), parallel tool calls, forced `tool_choice` + `xgrammar` `json_schema`, streaming SSE `delta.tool_calls`, and Anthropic `/v1/messages` multi-turn `tool_use -> tool_result`.
 
-### 2. 64 / 128 / 256-Stream Concurrent SSE Microbenchmark (4 Epoll Mock Upstreams)
+### 2. 64 / 128 / 256-Stream Synthetic HTTP/SSE Proxy Microbenchmark (4 Epoll Mock Upstreams — Gateway Headroom Only, Not GPU Inference)
 
-**Paced 200 tok/s/stream (`100` chunks/stream, `5 ms` interval):**
+**Paced 200 SSE chunks/s per stream (`100` chunks/stream, `5 ms` interval):**
 
-| Streams | Router | Agg tok/s | TTFB p50 | TTFB p95 | TTFB p99 | SSE Jitter p99 | CPU Time | CPU % | RSS |
+| Streams | Router | Proxy SSE chunks/s | TTFB p50 | TTFB p95 | TTFB p99 | SSE Jitter p99 | CPU Time | CPU % | RSS |
 |---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
 | 64 | Python `qwen4_router.py` | 11,565 | 209.4 ms | 231.5 ms | 237.8 ms | 160.1 ms | 0.430 s | 77.7% | 30.0 MiB |
 | 64 | **`C++20` `qwen4_router_cpp`** | **11,893** | **33.4 ms** | **40.7 ms** | **40.7 ms** | **5.0 ms** | **0.190 s** | **35.3%** | **3.8 MiB** |
@@ -62,9 +62,9 @@ With optional Python orchestrator delegation for multi-pass `-loop`/`-max`/`-bes
 | 256 | Python `qwen4_router.py` | 32,308 | 277.1 ms | 441.0 ms | 461.7 ms | 177.6 ms | 1.180 s | 148.9% | 37.5 MiB |
 | 256 | **`C++20` `qwen4_router_cpp`** | **49,321 (+52.7%)** | **0.95 ms (291x)** | **19.8 ms (22.3x)** | **19.9 ms (23.2x)** | **5.0 ms (35.5x)** | **0.450 s (2.6x)** | **86.7%** | **4.3 MiB (8.7x)** |
 
-**Full-Blast Unpaced Burst (`128` chunks/stream, `0 ms` interval, `256` streams = `32,768` SSE chunks):**
-- Python `qwen4_router.py`: `240,770 tok/s` (`136.1 ms` wall, `58.3 ms` TTFB p50, `128.9 ms` TTFB p99, `0.180 s` CPU, `28.5 MiB` RSS)
-- **`C++20` `qwen4_router_cpp`**: **`1,659,346 tok/s` (`6.89x` faster!)**, `19.7 ms` wall, **`2.29 ms` TTFB p50 (`25.5x` faster!)**, **`16.25 ms` TTFB p99**, **`0.010 s` CPU (`18x` lower!)**, **`4.3 MiB` RSS**
+**Full-Blast Unpaced Proxy Burst (`128` chunks/stream, `0 ms` interval, `256` streams = `32,768` mock SSE chunks):**
+- Python `qwen4_router.py`: `240,770 SSE chunks/s` (`136.1 ms` wall, `58.3 ms` TTFB p50, `128.9 ms` TTFB p99, `0.180 s` CPU, `28.5 MiB` RSS)
+- **`C++20` `qwen4_router_cpp`**: **`1,659,346 SSE chunks/s` (`6.89x` faster!)**, `19.7 ms` wall, **`2.29 ms` TTFB p50 (`25.5x` faster!)**, **`16.25 ms` TTFB p99**, **`0.010 s` CPU (`18x` lower!)**, **`4.3 MiB` RSS**
 
 ### 3. Real Live Basalt `c=64` Burst A/B (`ABBA` 2-Round Average, `16,384` Generated Tokens/Round)
 
