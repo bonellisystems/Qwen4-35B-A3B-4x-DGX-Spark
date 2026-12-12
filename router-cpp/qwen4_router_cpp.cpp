@@ -1883,7 +1883,15 @@ private:
                 }
             }
             bool is_auto = ends_with(norm_model, "-auto") || norm_model == base_alias + "-auto";
-            if (eff_loop >= 2 || eff_bon >= 2 || is_auto) {
+            bool wants_compact = false;
+            {
+                auto it = s->cli_headers.find("x-qwen4-compact-context");
+                if (it != s->cli_headers.end()) {
+                    std::string v = to_lower_ascii(trim_ascii(it->second));
+                    wants_compact = (v == "1" || v == "true" || v == "yes" || v == "on");
+                }
+            }
+            if (eff_loop >= 2 || eff_bon >= 2 || is_auto || wants_compact) {
                 needs_orchestrator = true;
             }
         }
