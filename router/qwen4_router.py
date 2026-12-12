@@ -26,6 +26,7 @@ import json
 import os
 import queue
 import re
+import sys
 import threading
 import time
 import urllib.error
@@ -35,6 +36,15 @@ from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+
+_THIS_DIR = str(Path(__file__).resolve().parent)
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+from context_compaction import (  # noqa: E402
+    CompactionConfig,
+    CompactionTracker,
+    is_compaction_requested,
+)
 
 BASE_MODEL_NAME = os.environ.get("QWEN4_MODEL_ALIAS", "qwen4-35b-a3b")
 LOOP_MODEL_NAME = f"{BASE_MODEL_NAME}-loop"
@@ -546,6 +556,7 @@ class SparkClusterRouter:
         dream_state_dir: Path | None = None,
         loop_t2_backends: list[str] | None = None,
         loop_t3_backends: list[str] | None = None,
+        compact_context_default: bool = False,
     ):
         self.backends = [BackendState(u, f"spark{i+1}") for i, u in enumerate(backends)]
         self.loop_t2_backends = [BackendState(u, f"loop-t2-{i+1}") for i, u in enumerate(loop_t2_backends or [])]
@@ -555,6 +566,8 @@ class SparkClusterRouter:
         self.dream_state_dir = dream_state_dir
         self.dream_hints: dict[str, Any] = {}
         self.prefix_pins: dict[str, int] = {}
+        self.compact_context_default = bool(compact_context_default)
+        self.compactor = CompactionTracker()
         self.stats = {
             "d1_requests": 0,
             "d2_loop_requests": 0,
@@ -565,6 +578,9 @@ class SparkClusterRouter:
             "neural_loop_requests": 0,
             "anthropic_requests": 0,
             "dream_reloads": 0,
+            "compacted_requests": 0,
+            "compaction_epochs": 0,
+            "compaction_chars_saved": 0,
             "started_at": time.time(),
         }
         if self.trace_dir:
@@ -812,6 +828,7 @@ def _normalize_backend_body(payload: dict[str, Any]) -> dict[str, Any]:
     clean = dict(payload)
     clean.pop("loop_depth", None)
     clean.pop("best_of_n", None)
+    clean.pop("compact_context", None)
     clean["model"] = BACKEND_MODEL_NAME
     return clean
 
@@ -1328,6 +1345,24 @@ def make_handler(router: SparkClusterRouter):
                     self._send_json(400, {"error": "messages must be a list of objects"})
                     return
 
+            # Strictly opt-in lossless epoch-watermark context compaction (OFF by default)
+            if req_path == "/v1/chat/completions" and isinstance(msgs, list):
+                compact_on, compact_cfg = is_compaction_requested(
+                    payload,
+                    self.headers,
+                    default_enabled=router.compact_context_default,
+                )
+                if compact_on:
+                    cres = router.compactor.compact(msgs, compact_cfg, tools=payload.get("tools"))
+                    if cres.compacted:
+                        payload = dict(payload)
+                        payload["messages"] = cres.messages
+                        with router.lock:
+                            router.stats["compacted_requests"] += 1
+                            router.stats["compaction_chars_saved"] += cres.chars_saved
+                            if cres.epoch_advanced:
+                                router.stats["compaction_epochs"] += 1
+
             prefix_key = extract_prefix_key(payload)
             stream = bool(payload.get("stream", False))
 
@@ -1569,6 +1604,11 @@ def main() -> int:
     ap.add_argument("--loop-t3-backends", default="", help="Optional comma-separated co-resident Looped-Qwen4 T=3 backend URLs")
     ap.add_argument("--trace-dir", default=os.path.expanduser("~/qwen4/state/traces"))
     ap.add_argument("--dream-state-dir", default=os.path.expanduser("~/qwen4/state"))
+    ap.add_argument(
+        "--compact-context",
+        action="store_true",
+        help="Opt-in: enable lossless epoch-watermark context compaction by default for long agent histories",
+    )
     args = ap.parse_args()
 
     backends = [u.strip() for u in args.backends.split(",") if u.strip()]
@@ -1580,6 +1620,7 @@ def main() -> int:
         dream_state_dir=Path(args.dream_state_dir) if args.dream_state_dir else None,
         loop_t2_backends=loop_t2,
         loop_t3_backends=loop_t3,
+        compact_context_default=args.compact_context,
     )
     router.check_health_all()
     class _RouterHTTPServer(ThreadingHTTPServer):
