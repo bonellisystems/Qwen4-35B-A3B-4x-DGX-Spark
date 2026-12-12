@@ -74,7 +74,7 @@ if [ -f "$PATCH_FILE" ]; then
 fi
 
 echo "=== 1. Building stock-ptxas native Arm64 sm_121 Basalt (with GB10 DP=1 patch) ==="
-mkdir -p build/bin
+mkdir -p build/bin bin
 CUDACXX="$STOCK_NVCC" \
 cmake -S . -B build \
   -DCMAKE_BUILD_TYPE=Release \
@@ -106,7 +106,7 @@ if [ -n "$CUBIT_NVCC" ] && [ -x "$CUBIT_NVCC" ]; then
   export CUBIT_OPT_PASS3C="${CUBIT_OPT_PASS3C:-0}"
   OPT_SHA="$(sha256sum "$CUBIT_SASS_OPT" 2>/dev/null | awk '{print $1}' || echo none)"
   CUBIT_ENV_STR="CUBIT_NVCC=$CUBIT_NVCC|OPT_SHA=$OPT_SHA|FILTER=$CUBIT_OPT_FILTER|MMA=$CUBIT_OPT_MMA_STALL|HMMA=$CUBIT_OPT_HMMA_STALL|HMMA_NOP=$CUBIT_OPT_HMMA_STRIP_NOP|HMMA_SHD=$CUBIT_OPT_HMMA_SHADOW|IMMA=$CUBIT_OPT_IMMA_STALL|IMMA_NOP=$CUBIT_OPT_IMMA_STRIP_NOP|IMMA_SHD=$CUBIT_OPT_IMMA_SHADOW|PLOP3=$CUBIT_OPT_ELIM_PLOP3|PASS3C=$CUBIT_OPT_PASS3C"
-  mkdir -p build-cubit/bin
+  mkdir -p build-cubit/bin bin
   if [ -d build-cubit/CMakeFiles ]; then
     if [ ! -f build-cubit/.cubit_env.stamp ] || [ "$(cat build-cubit/.cubit_env.stamp)" != "$CUBIT_ENV_STR" ]; then
       echo "CUBIT_OPT_* or CUBIT_NVCC changed; invalidating build-cubit CUDA objects..."

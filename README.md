@@ -173,12 +173,19 @@ cargo build --release --manifest-path ~/cubit/Cargo.toml
 #     Automatically applies 112-file patches/basalt-gb10-dp1-opt.patch & auto-synthesizes ~/cuda-cubit via scripts/setup_cubit_wrapper.sh + scripts/cubit_sass_opt.py
 ./scripts/build_basalt_cubit.sh
 # (Or pass --allow-stock-fallback for the stock-ptxas patched build; keeps ~98-99% of NVFP4 gains, cubit adds +1-2.4% on Q8-IMMA/HMMA prefill)
-python3 -m venv ~/qwen4/basalt/.venv && ~/qwen4/basalt/.venv/bin/pip install --upgrade pip Jinja2 numpy pillow psutil pypdf PyYAML regex tqdm
+python3 -m venv ~/qwen4/basalt/.venv
+~/qwen4/basalt/.venv/bin/pip install --upgrade pip huggingface_hub safetensors Jinja2 numpy pillow psutil pypdf PyYAML regex tqdm
 make -C router-cpp && make -C router-cpp test
 # Optional: Build dual-PF 400G ConnectX-7 RDMA KV transfer benchmark (requires libibverbs-dev):
 make -C rdma
 
-python3 scripts/splice_ple_q8.py \
+# 1c. Download base checkpoints via Hugging Face CLI & splice lossless Q8_0 PLE (sync across all 4 nodes over CX-7):
+~/qwen4/basalt/.venv/bin/hf download jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt --local-dir ~/qwen4/models/basalt-jesdga
+~/qwen4/basalt/.venv/bin/hf download Qwen/Qwen4-35B-A3B-FP8 --local-dir ~/qwen4/models/qwen4-fp8
+# Optional (only needed for Official-Q8All):
+~/qwen4/basalt/.venv/bin/hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/qwen4/models/dflash2
+
+~/qwen4/basalt/.venv/bin/python scripts/splice_ple_q8.py \
   --src ~/qwen4/models/basalt-jesdga/Qwen4-35B-A3B-NVFP4.basalt \
   --checkpoint ~/qwen4/models/qwen4-fp8 \
   --out ~/qwen4/models/spark-nvfp4-q8ple/Qwen4-35B-A3B-NVFP4-Q8PLE-Spark.basalt
