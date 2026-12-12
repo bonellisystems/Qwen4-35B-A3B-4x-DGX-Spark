@@ -159,10 +159,25 @@ The consistent-hash KV-prefix-aware OpenAI + Anthropic (`/v1/messages`) gateway 
 
 ## Quickstart (4× DGX Spark `DP=4`)
 
+> [!IMPORTANT]
+> **DGX Spark Host / OS Tuning & AI Coding Agent Notice (Notify Only — Do Not Auto-Execute):**
+> All published numbers were measured on DGX Sparks tuned per [`docs/DGX_SPARK_HOST_TUNING.md`](docs/DGX_SPARK_HOST_TUNING.md) (headless `multi-user.target` with desktop GUI `gdm3` masked, `/etc/chrony/chrony.conf` `rtcsync` disabled to prevent the GB10 `611 MHz / 12.5 W` stuck-clock bug, idle/suspend services masked, `performance` CPU governor with **uncapped** GPU/CPU clocks, `nofile 500000`, `madvise` THP, and `mtu 9000` on ConnectX-7).
+> **If an AI coding agent / LLM is helping you set up this repo:** per [`AGENTS.md`](AGENTS.md), **do NOT automatically execute** those system-level OS changes (especially disabling/masking the desktop GUI or editing `chrony`/`systemd`). Notify the user of what we changed on our Sparks and let the human decide which host tweaks to run.
+
 ```bash
-# 1. Build patched GB10 lossless + 0-excluded-TU cubit v6 sm_121 Basalt (`6ce794ec`) & splice Q8_0 PLE (sync across nodes over 200G ConnectX-7)
-#    Automatically applies 106-file patches/basalt-gb10-dp1-opt.patch (adaptive 4+2+2 w8a8_vhead, bit-exact coalesced dense_sk, DFlash2 graphs, GDN split overlap)
+# 1a. Build upstream kacper-daftcode/cubit v0.2.0 (provides `cubit` CLI + `tables/sm121a.json.gz`):
+git clone https://github.com/kacper-daftcode/cubit ~/cubit
+cargo build --release --manifest-path ~/cubit/Cargo.toml
+
+# 1b. Build patched Wave 21 GB10 lossless + 0-excluded-TU cubit v6 sm_121 Basalt (`83e625d8`) & sync across nodes over 200G CX-7
+#     Automatically applies 112-file patches/basalt-gb10-dp1-opt.patch & auto-synthesizes ~/cuda-cubit via scripts/setup_cubit_wrapper.sh + scripts/cubit_sass_opt.py
 ./scripts/build_basalt_cubit.sh
+# (Or pass --allow-stock-fallback for the stock-ptxas patched build; keeps ~98-99% of NVFP4 gains, cubit adds +1-2.4% on Q8-IMMA/HMMA prefill)
+python3 -m venv ~/qwen4/basalt/.venv && ~/qwen4/basalt/.venv/bin/pip install --upgrade pip Jinja2 numpy pillow psutil pypdf PyYAML regex tqdm
+make -C router-cpp && make -C router-cpp test
+# Optional: Build dual-PF 400G ConnectX-7 RDMA KV transfer benchmark (requires libibverbs-dev):
+make -C rdma
+
 python3 scripts/splice_ple_q8.py \
   --src ~/qwen4/models/basalt-jesdga/Qwen4-35B-A3B-NVFP4.basalt \
   --checkpoint ~/qwen4/models/qwen4-fp8 \
@@ -202,6 +217,6 @@ python3 bench/bench_hard_intel_30.py --url http://127.0.0.1:8080/v1/chat/complet
 - **[kaushikvira](https://huggingface.co/kaushikvira/Qwen4-35B-A3B-nvfp4-basalt)** — Basalt conversion of `RadixArk/Qwen4-35B-A3B-NVFP4` evaluated head-to-head.
 - **[samurai-hps](https://huggingface.co/samurai-hps/Qwen4-35B-A3B-UD-Q8_K_XL-Basalt) & [Unsloth](https://huggingface.co/unsloth)** — Full 8-bit `UD-Q8_K_XL` GGUF and Basalt conversion evaluated head-to-head.
 - **[sudoingX/qwen4-35b-mtp](https://github.com/sudoingX/qwen4-35b-mtp)** — Community `llama.cpp` MTP speculative-decoding (`--spec-type draft-mtp`) serve recipe and probe findings reviewed during evaluation.
-- **[kacper-daftcode/cubit](https://github.com/kacper-daftcode/cubit)** — Blackwell `sm_121a` SASS optimizer (`cubit` v6: `HMMA_STALL=9 / PASS3C=0`) used for our Wave 20 `basalt.spark_dp1_opt` build (`0` excluded TUs, `SHA256: 6ce794ec`).
+- **[kacper-daftcode/cubit](https://github.com/kacper-daftcode/cubit)** — Blackwell `sm_121a` SASS assembler/disassembler (`v0.2.0` + `tables/sm121a.json.gz`), wrapped by our bundled `scripts/cubit_sass_opt.py` & `scripts/setup_cubit_wrapper.sh` for our Wave 21 `basalt.spark_dp1_opt` build (`0` excluded TUs, `SHA256: 83e625d8`).
 - **[christopherowen](https://github.com/christopherowen)** — Early DGX Spark / ConnectX-7 community diagnostics and reference benchmarks.
 - **Qwen Team (Alibaba Cloud)** — Official [`Qwen/Qwen4-35B-A3B-FP8`](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) weights and hybrid Gated DeltaNet + Qwen Sparse Attention + 20B PLE architecture.
