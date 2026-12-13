@@ -34,7 +34,10 @@ if str(_REPO_ROOT / "router") not in sys.path:
 from context_compaction import (  # noqa: E402
     CompactionConfig,
     CompactionTracker,
+    assess_pre_exit_verification,
+    build_pre_exit_verification_prompt,
     is_compaction_requested,
+    is_pre_exit_verify_requested,
 )
 
 _EFFORT_ALIASES = {
@@ -81,7 +84,25 @@ class ReasoningCache:
             "rc_saved": 0,
             "rc_injected": 0,
             "rc_missed": 0,
+            "pre_exit_nudges": 0,
+            "pre_exit_resumed": 0,
         }
+        self._pre_exit_nudged: set[str] = set()
+
+    def try_claim_pre_exit_nudge(self, cid: str) -> bool:
+        """Atomically claim the single allowed pre-exit verification nudge for conversation `cid`."""
+        if not cid:
+            return False
+        with self._lock:
+            if cid in self._pre_exit_nudged:
+                return False
+            self._pre_exit_nudged.add(cid)
+            self.stats["pre_exit_nudges"] += 1
+            return True
+
+    def mark_pre_exit_resumed(self) -> None:
+        with self._lock:
+            self.stats["pre_exit_resumed"] += 1
 
     @staticmethod
     def conv_id(messages: list[dict[str, Any]]) -> str:
@@ -165,6 +186,9 @@ def make_handler(
     compactor: CompactionTracker | None = None,
     compact_default: bool = False,
     default_compact_cfg: CompactionConfig | None = None,
+    verify_before_exit_default: bool = False,
+    verify_min_turns: int = 8,
+    verify_long_turns: int = 30,
     strip_zero_temp: bool = True,
     inject_rc: bool = True,
     timeout_s: float = 1800.0,
@@ -203,6 +227,7 @@ def make_handler(
                             "status": "ok",
                             "upstream": upstream_base,
                             "compact_default": compact_default,
+                            "verify_before_exit_default": verify_before_exit_default,
                             "stats": cache.stats,
                             "compaction_stats": tracker.stats,
                         }
@@ -273,11 +298,15 @@ def make_handler(
                 payload["top_k"] = top_k
 
             compact_on, req_cfg = is_compaction_requested(payload, self.headers, default_enabled=compact_default)
+            verify_exit_on = is_pre_exit_verify_requested(
+                payload, self.headers, default_enabled=verify_before_exit_default
+            )
             # If compaction is enabled via proxy default and no per-request dict override was given, use CLI base_cfg
             eff_compact_cfg = (
                 req_cfg if isinstance(payload.get("compact_context"), dict) else base_cfg
             )
             payload.pop("compact_context", None)
+            payload.pop("verify_before_exit", None)
 
             messages = payload.get("messages")
             cid = ""
@@ -346,6 +375,7 @@ def make_handler(
             usage: dict[str, Any] = {}
             finish = ""
             ntools = 0
+            pre_exit_tag = ""
             try:
                 resp_obj = json.loads(resp_bytes.decode("utf-8"))
                 usage = resp_obj.get("usage") or {}
@@ -353,6 +383,62 @@ def make_handler(
                 finish = choice.get("finish_reason", "")
                 msg = choice.get("message") or {}
                 ntools = len(msg.get("tool_calls") or [])
+
+                # Opt-in general pre-exit self-verification hook (max 1 KV-hot nudge per conversation)
+                if (
+                    verify_exit_on
+                    and status == 200
+                    and finish == "stop"
+                    and ntools == 0
+                    and isinstance(messages, list)
+                    and payload.get("tools")
+                ):
+                    assessment = assess_pre_exit_verification(
+                        messages,
+                        min_tool_turns=verify_min_turns,
+                        long_session_turns=verify_long_turns,
+                    )
+                    if assessment["should_nudge"] and cache.try_claim_pre_exit_nudge(cid):
+                        nudge_payload = dict(payload)
+                        nudge_msgs = list(payload.get("messages") or [])
+                        draft_asst: dict[str, Any] = {"role": "assistant", "content": msg.get("content") or ""}
+                        if isinstance(msg.get("reasoning_content"), str) and msg.get("reasoning_content"):
+                            draft_asst["reasoning_content"] = msg["reasoning_content"]
+                        nudge_msgs.append(draft_asst)
+                        nudge_msgs.append({"role": "user", "content": build_pre_exit_verification_prompt(assessment)})
+                        nudge_payload["messages"] = nudge_msgs
+                        nudge_req = urllib.request.Request(
+                            f"{upstream_base}/v1/chat/completions",
+                            data=json.dumps(nudge_payload).encode("utf-8"),
+                            headers=fwd_headers,
+                            method="POST",
+                        )
+                        try:
+                            with urllib.request.urlopen(nudge_req, timeout=timeout_s) as nresp:
+                                nbytes = nresp.read()
+                                nstatus = nresp.status
+                                nct = nresp.headers.get("Content-Type", "application/json")
+                            if nstatus == 200:
+                                nobj = json.loads(nbytes.decode("utf-8"))
+                                nchoice = (nobj.get("choices") or [{}])[0]
+                                nmsg = nchoice.get("message") or {}
+                                n_tcs = nmsg.get("tool_calls") or []
+                                n_txt = (nmsg.get("content") or "").strip()
+                                if n_tcs or n_txt:
+                                    resp_bytes = nbytes
+                                    ct = nct
+                                    resp_obj = nobj
+                                    usage = resp_obj.get("usage") or usage
+                                    choice = nchoice
+                                    finish = choice.get("finish_reason", "")
+                                    msg = nmsg
+                                    ntools = len(n_tcs)
+                                    if n_tcs:
+                                        cache.mark_pre_exit_resumed()
+                                    pre_exit_tag = f" pre_exit_nudge={'resumed' if n_tcs else 'confirmed'}({','.join(assessment['reasons'])})"
+                        except Exception as ne:
+                            print(f"[proxy] pre_exit_nudge_warn cid={cid}: {ne}", flush=True)
+
                 if inject_rc and cid and assistant_idx >= 0:
                     saved_chars = cache.save(cid, assistant_idx, msg)
             except Exception as e:
@@ -370,7 +456,7 @@ def make_handler(
                 f"[proxy] cid={cid} idx={assistant_idx:3d} prefix_drop={int(stripped_prefix)} "
                 f"temp0_drop={int(temp_stripped)} rc_inj={injected}/{eligible} rc_save={saved_chars} "
                 f"pt={pt} cached={cached_tok} ct={ct_tok} tools={ntools} fin={finish}"
-                f"{comp_tag} dt={time.monotonic()-t0:.1f}s",
+                f"{comp_tag}{pre_exit_tag} dt={time.monotonic()-t0:.1f}s",
                 flush=True,
             )
             self._send_json(status, resp_bytes, ct)
@@ -397,6 +483,13 @@ def main() -> int:
     ap.add_argument("--compact-trigger-tool-msgs", type=int, default=80)
     ap.add_argument("--compact-keep-turns", type=int, default=25)
     ap.add_argument("--compact-max-tool-chars", type=int, default=1_200)
+    ap.add_argument(
+        "--verify-before-exit",
+        action="store_true",
+        help="Opt-in general pre-exit self-verification check (max 1 KV-hot nudge per conversation)",
+    )
+    ap.add_argument("--verify-min-turns", type=int, default=8)
+    ap.add_argument("--verify-long-turns", type=int, default=30)
     args = ap.parse_args()
 
     cache = ReasoningCache()
@@ -413,6 +506,9 @@ def main() -> int:
         compactor=compactor,
         compact_default=args.compact_context,
         default_compact_cfg=compact_cfg,
+        verify_before_exit_default=args.verify_before_exit,
+        verify_min_turns=args.verify_min_turns,
+        verify_long_turns=args.verify_long_turns,
         strip_zero_temp=not args.no_strip_zero_temp,
         inject_rc=not args.no_inject_rc,
         timeout_s=args.timeout,
@@ -428,7 +524,8 @@ def main() -> int:
     print(
         f"[proxy] listening on http://{args.host}:{args.port} -> {normalize_upstream(args.upstream)} "
         f"(strip_zero_temp={not args.no_strip_zero_temp}, inject_rc={not args.no_inject_rc}, "
-        f"reasoning_effort={normalize_effort(args.reasoning_effort)}, compact_context={args.compact_context})",
+        f"reasoning_effort={normalize_effort(args.reasoning_effort)}, compact_context={args.compact_context}, "
+        f"verify_before_exit={args.verify_before_exit})",
         flush=True,
     )
     try:

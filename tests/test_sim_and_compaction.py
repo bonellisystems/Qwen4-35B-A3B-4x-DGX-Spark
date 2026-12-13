@@ -415,6 +415,129 @@ class TestRouterAndProxyCompactionE2E(unittest.TestCase):
             up.shutdown()
             up.server_close()
 
+    def test_failure_preserving_compaction_and_pre_exit_verification_hook(self):
+        # 1. Recent failing tool outputs before watermark retain richer failure detail while staying KV-prefix deterministic
+        orig = _make_agent_transcript(56, tool_output_lines=90, reasoning_chars=1500, include_errors=True)
+        cfg = CC.CompactionConfig(
+            trigger_tokens=100_000,
+            trigger_tool_msgs=40,
+            keep_recent_turns=25,
+            max_old_tool_chars=1200,
+            preserve_recent_failure_tools=2,
+            max_failure_tool_chars=3600,
+        )
+        tracker = CC.CompactionTracker()
+        r1 = tracker.compact(orig, cfg)
+        self.assertTrue(r1.compacted)
+        self.assertEqual(CC.verify_tool_call_integrity(orig, r1.messages), [])
+        # Latest failing tool before watermark carries failure_preserved=1 (or stays verbatim if <= 3600 chars)
+        wm = r1.watermark_idx
+        pre_wm_tools = [r1.messages[i]["content"] for i in range(wm) if r1.messages[i].get("role") == "tool"]
+        self.assertTrue(
+            any("failure_preserved=1" in c or (len(c) > 1200 and "AssertionError" in c) for c in pre_wm_tools),
+            "Recent failing tool output before watermark should retain higher diagnostic detail",
+        )
+        # Next turn keeps 100% byte-identical prefix before new turn!
+        orig2 = _make_agent_transcript(57, tool_output_lines=90, reasoning_chars=1500, include_errors=True)
+        r2 = tracker.compact(orig2, cfg)
+        self.assertFalse(r2.epoch_advanced)
+        self.assertEqual(
+            json.dumps(r2.messages[: len(r1.messages)], sort_keys=True),
+            json.dumps(r1.messages, sort_keys=True),
+        )
+
+        # 2. General pre-exit verification assessment catches unverified edits, unresolved failures, and long sessions
+        msgs_unver: list[dict] = [{"role": "user", "content": "Fix parser"}]
+        for i in range(10):
+            msgs_unver.append({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": f"c_{i}", "type": "function", "function": {"name": "edit_file" if i == 9 else "run_command", "arguments": '{"cmd":"pytest"}'}}],
+            })
+            msgs_unver.append({"role": "tool", "tool_call_id": f"c_{i}", "content": "{'exit_code': 0, 'stdout': 'ok'}"})
+        a_unver = CC.assess_pre_exit_verification(msgs_unver, min_tool_turns=8)
+        self.assertTrue(a_unver["should_nudge"])
+        self.assertTrue(a_unver["unverified_edit"])
+        self.assertIn("unverified_edit", a_unver["reasons"])
+
+        msgs_fail = list(msgs_unver)
+        msgs_fail.append({"role": "assistant", "content": "", "tool_calls": [{"id": "c_10", "type": "function", "function": {"name": "run_command", "arguments": '{"cmd":"pytest"}'}}]})
+        msgs_fail.append({"role": "tool", "tool_call_id": "c_10", "content": "{'exit_code': 1, 'stdout': '1 failed AssertionError'}"})
+        a_fail = CC.assess_pre_exit_verification(msgs_fail, min_tool_turns=8)
+        self.assertTrue(a_fail["should_nudge"])
+        self.assertTrue(a_fail["unresolved_failure"])
+
+        # 3. E2E vulcan_proxy opt-in --verify-before-exit nudges at most ONCE and resumes if model emits tool_call
+        class _StopThenResumeUpstream(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            calls = []
+
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self):
+                clen = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(clen).decode("utf-8"))
+                _StopThenResumeUpstream.calls.append(body)
+                if len(_StopThenResumeUpstream.calls) == 1:
+                    msg = {"role": "assistant", "content": "All done!"}
+                    fin = "stop"
+                elif len(_StopThenResumeUpstream.calls) == 2:
+                    msg = {
+                        "role": "assistant",
+                        "content": "",
+                        "reasoning_content": "Let me run pytest on my last edit.",
+                        "tool_calls": [{"id": "c_verify", "type": "function", "function": {"name": "run_command", "arguments": '{"cmd":"pytest"}'}}],
+                    }
+                    fin = "tool_calls"
+                else:
+                    msg = {"role": "assistant", "content": "Verified and complete."}
+                    fin = "stop"
+                out = json.dumps({
+                    "id": "v-1",
+                    "object": "chat.completion",
+                    "model": "qwen4-35b-a3b",
+                    "choices": [{"index": 0, "message": msg, "finish_reason": fin}],
+                    "usage": {"prompt_tokens": 500, "completion_tokens": 20, "total_tokens": 520},
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+        up = _TestHTTPServer(("127.0.0.1", 0), _StopThenResumeUpstream)
+        up_port = up.server_address[1]
+        threading.Thread(target=up.serve_forever, daemon=True).start()
+        cache = VP.ReasoningCache()
+        psrv = _TestHTTPServer(
+            ("127.0.0.1", 0),
+            VP.make_handler(f"http://127.0.0.1:{up_port}", cache, verify_before_exit_default=True, verify_min_turns=8),
+        )
+        p_port = psrv.server_address[1]
+        threading.Thread(target=psrv.serve_forever, daemon=True).start()
+        try:
+            _StopThenResumeUpstream.calls.clear()
+            tools = [{"type": "function", "function": {"name": "run_command"}}]
+            # First exit attempt triggers 1 KV-hot nudge -> model resumes with tool_calls!
+            st1, out1 = self._post(p_port, {"model": "qwen4-35b-a3b", "messages": msgs_unver, "tools": tools})
+            self.assertEqual(st1, 200)
+            self.assertEqual(len(_StopThenResumeUpstream.calls), 2)
+            self.assertEqual(out1["choices"][0]["finish_reason"], "tool_calls")
+            self.assertEqual(cache.stats["pre_exit_nudges"], 1)
+            self.assertEqual(cache.stats["pre_exit_resumed"], 1)
+            # Second exit attempt for the same conversation MUST NOT nudge again (max 1 nudge invariant!)
+            st2, out2 = self._post(p_port, {"model": "qwen4-35b-a3b", "messages": msgs_unver, "tools": tools})
+            self.assertEqual(st2, 200)
+            self.assertEqual(len(_StopThenResumeUpstream.calls), 3)
+            self.assertEqual(out2["choices"][0]["finish_reason"], "stop")
+            self.assertEqual(cache.stats["pre_exit_nudges"], 1)
+        finally:
+            psrv.shutdown()
+            psrv.server_close()
+            up.shutdown()
+            up.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

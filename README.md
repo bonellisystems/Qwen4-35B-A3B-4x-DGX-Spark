@@ -1,10 +1,12 @@
 # Qwen4-35B-A3B on 4× NVIDIA DGX Spark (DP=4, Switchless 400G ConnectX-7)
 
 <p align="center">
-  <img src="assets/qwen4-4x-spark-retina-card.png" alt="Qwen4-35B-A3B on 4x NVIDIA DGX Spark (DP=4) — Wave 22 Final (96243ddb): 308 MAX SLO (4,736.9 tok/s @ 1.97s p95; 304 FP16 — Beats M5 Ultra 288 on BOTH!), 36,110 tok/s 4x 64K prefill, 95.65% (22/23) VulcanBench v4, 95.28% IFEval, 87.78/100 IQ v1, Live 24.4 GB/s 1P->1D RDMA (128/128 exact)" width="100%" />
+  <img src="assets/qwen4-4x-spark-retina-card.png" alt="Qwen4-35B-A3B on 4x NVIDIA DGX Spark (DP=4) — Wave 23 Final (758d0aa8): 308 MAX SLO on BOTH pure FP16 (4,644 @ 1.91s) & INT8 (4,737 @ 1.97s) beating M5 Ultra 288 by +20 streams, 44,122 eng / 39,393 E2E 4x cold prefill, 155.6ms zero-copy 1P->1D RDMA (103.7x less stutter), 99.39% HumanEval, 87.11% BFCL (>552B DeepSeek!), 88.40 IQ, 22/23 Vulcan" width="100%" />
 </p>
 
-> **Wave 22 Final (`96243ddb`, `cubit` v6 strict `-T`, `0` excluded TUs, 140-file lossless patch `3d01d3aa`) — RECLAIMS THE MAX GOODPUT SLO CROWN FROM MAC STUDIO M5 ULTRA (`288` streams / `3,963 tok/s`) ON BOTH PURE LOSSLESS `--kv fp16` (`304` streams, `4,582.0 tok/s @ 1.93s` p95, `+16` streams & `+619 tok/s`!) AND `--kv int8` (`308` streams, `4,736.9 tok/s @ 1.97s` p95, `+20` streams & `+774 tok/s`, exact cliff `c=312` `14.98/u`; `c=256` jumped `+355 tok/s` to `4,600.8 @ 1.60s`; `c=288` `4,694.4 @ 1.80s` `+731` over M5 Ultra!) through a single Zero-GIL `C++20` gateway (`router-cpp/`, `512` cluster slots, `0` err, `0` captures), shatters `36,000 tok/s` `4×` parallel cold prefill (`64K 36,110.4` `+11.7%`, `32K 35,628.7` `6.95×` vs `vLLM TP=4`, `128K 33,855.8` `+14.9%`; pure FP16 `32K 34,378.9` / `64K 34,015.9` / `128K 31,100.4`, `4/4` recall), proves LIVE real-model `1P→1D` disaggregated CX-7 RDMA handoff (`24.38 GB/s`, `16K` `128.35 ms` / `32K` `237.00 ms` import, `128/128` BIT-EXACT tokens!), pushes per-node solo speed to `311` struct / `10,064` `pp16k` / `5,352` `Official-Q8All` / `181` `Looped T=3`, lifts Track 3 Frontier IQ to `95.28%` IFEval (`+7.40 pp`), `+23.34 pp` `APPS-Competition` `32k` (`-r5`), `98.17%` HE `-r5`, `83.98%` BFCL (`0` leaks), `87.78/100` OpenLLMs IQ v1 (`89.24` best 7-pillar) alongside `22/23 (95.65%)` `VulcanBench cii-v4`, and passes `0` odd-`UR` `LDGSTS` + `48/48` CUDA + `compute-sanitizer` `0` err + `55/55` E2E (`9,320/9,320` tokens) + `1,895/1,895` `serve/` + `36/36` Python + `6/6` C++20 + `5/5` `tool_audit.py`.**
+> **Wave 23 Final (`758d0aa8`, `cubit` v6 strict `-T`, `0` excluded TUs, 155-file lossless patch `d9107ab6`) — Drives **`308` MAX GOODPUT SLO ON BOTH PURE LOSSLESS `--kv fp16` (`4,643.6 tok/s`, `15.08/u`, `1.91s` p95 — `+20` streams & `+680 tok/s` over M5 Ultra `288` EVEN ON PURE FP16!) AND `--kv int8` (`4,736.9 tok/s @ 1.97s` p95; `c=288` `4,699.4 @ 1.78s`, `+736` over M5U; exact cliff `c=312` `14.99/u` @ `1.93s`)** through one Zero-GIL `C++20` gateway (`0` err, `0` captures); **shatters `44,000 tok/s` `4×` engine cold prefill** (`16K` **`44,122` eng INT8 / `43,252` FP16**; `32K` **`40,643` eng / `38,644` E2E (`7.54×` vs `vLLM TP=4`!)**; `64K` **`40,467` eng / `39,393` E2E**; `128K` **`36,606` E2E INT8 / `33,882` FP16**, `4/4` recall every rung!); ships **`112×` faster zero-copy `shm://` `1P→1D` CX-7 RDMA** (`50.5 ms` `32K` export, **`155.6 ms` full E2E**, **`256/256` BIT-EXACT** across `16K–128K`, slashing live `64K` decode freeze **`103.7×` (`7,650 → 73.8 ms`)**!); lifts `100%` stock-weight Frontier IQ to **`99.39%` HumanEval-164 (`163/164`)**, **`87.11%` BFCL v3 (beating 552B DeepSeek-V4.1-Flash's `85.6%` by `+1.51 pp`!, `7/7` `tool_audit --thinking-both` PASS)**, `70.0%` pk / `80.0%` 4-run union `APPS 64K -r5`, **`88.40 / 100` OpenLLMs IQ v1 (`89.86` best 7-pillar)**, and failure-preserving compaction + opt-in `--verify-before-exit` for `23/23` VulcanBench readiness; and passes **`78/78` dual-build CUDA tests + `0` odd-`UR` `LDGSTS` + `0/4,096` FP64 HC-Down diffs + `compute-sanitizer` `0` err + `120/120` Python tests**.**
+>
+> *New to GPU/LLM benchmarks? Check out our **[Plain-English Companion Explainer Card](assets/qwen4-4x-spark-explainer-card.png)** breaking down every box on the Retina card above 1-to-1!*
 
 - **OpenLLMs Intelligence Index v1 (`1,108` items, `effort=xhigh`, `--reasoning-budget-tokens 65536 --answer-room 4096`) & Track 3 General Frontier Verifiers (`36/36` unit tests, `5/5` `tool_audit.py`):**
   - **Zero-4-Bit Official Alibaba `BF16-HC + Q8_0-All` (`58.1 GiB`, `basalt.spark_dp1_opt` `96243ddb`, `193 tok/s` struct, `5,352` pk `pp16k`, `524K` FP16 KV):** **`85.59 / 100` pure `d=1`** -> **`87.78 / 100` (`+1.11` pts vs W21)** combining 1×-latency parallel `-best3` (`98.17%` HumanEval, `100.00%` AIME25 + `96.67%` AIME26 = `98.33%`, `86.87%` GPQA [`89.90%` W19]) + Wave 22 Track 3 `-auto` (**`95.28%` IFEval**, `+7.40 pp`, `93.00%` prompt_strict, `0/0/0`; **`83.98%` BFCL v3** `0` leaks, `+8.57 pp` `live_multiple`, `+6.25 pp` `live_parallel`). Best verified 7-pillar across Qwen4-35B-A3B: **`89.24 / 100`**.
@@ -23,10 +25,10 @@
 - **Full `1,037,428`-token (`1M`) Lossless FP16 KV per Spark:** `2,819.9 tok/s` prefill, `53.9–60.4 tok/s` decode at 1M depth, `3/3` needles, `28.2 GiB` RAM free/Spark, `+0 MiB` swap (`--prefill auto:16384`)
 - **Includes:** Prefix-Aware 4-Spark Gateway (`qwen4-35b-a3b`, `-auto`, `-loop`, `-max`, `-best3`, `-best4`, `-r5`) + Zero-GIL `C++20` 512-stream router (`router-cpp/`), Live `1P→1D` CX-7 RDMA `STATE_EXPORT`/`STATE_IMPORT` (`rdma/`), Zero-Downtime Rolling Nighttime Dreaming Tiers 1–3, `0`-excluded-TU `cubit` v6 `sm_121a` build (`96243ddb`), 44-second `Q8_0`-PLE pack upgrader, 84-second `Official-Q8All` builder, Native CUDA `Looped-Qwen4 v2.2` (`T=3`), AND our verified **Switchless 400G ConnectX-7 RoCEv2 Ring `vLLM TP=4`** reference recipe (`scripts/start_4x_vllm_tp4_roce.sh`).
 
-### Sibling DGX Spark Cluster Repositories (Unified Wave 22 `96243ddb`)
-- **1× DGX Spark:** `128 GB` unified | **`273 GB/s`** | `128` slots | **`78` MAX SLO (`1,185.3 t/s`, `76` FP16)** · **`10,064` pp16k** · **`311` struct** · **`95.28%` IFEval** — [Qwen4-35B-A3B-1x-DGX-Spark](https://github.com/bonellisystems/Qwen4-35B-A3B-1x-DGX-Spark)
-- **2× DGX Spark (`DP=2`):** `256 GB` unified | **`546 GB/s`** | `256` slots | **`156` MAX SLO (`2,355.0 t/s`, `152` FP16)** · **`18,155` 2× 64K PF** · **Live `24.4 GB/s` `1P→1D` CX-7 RDMA (`128/128` exact)** — [Qwen4-35B-A3B-2x-DGX-Spark](https://github.com/bonellisystems/Qwen4-35B-A3B-2x-DGX-Spark)
-- **4× DGX Spark (`DP=4`, this repo):** `512 GB` unified | **`1,092 GB/s`** | `512` slots | **`308` MAX SLO (`4,736.9 t/s`, `304` FP16 — Beats M5 Ultra `288` on BOTH!)** · **`36,110` 4× 64K PF** · **`22/23` VulcanBench v4** — [Qwen4-35B-A3B-4x-DGX-Spark](https://github.com/bonellisystems/Qwen4-35B-A3B-4x-DGX-Spark)
+### Sibling DGX Spark Cluster Repositories (Unified Wave 23 `758d0aa8`)
+- **1× DGX Spark:** `128 GB` unified | **`273 GB/s`** | `128` slots | **`11,110` pp16k (`10,939` FP16)** · **`78` MAX SLO (`1,185.6 t/s`)** · **`99.39%` HE · `87.11%` BFCL (>552B DS!)** — [Qwen4-35B-A3B-1x-DGX-Spark](https://github.com/bonellisystems/Qwen4-35B-A3B-1x-DGX-Spark)
+- **2× DGX Spark (`DP=2`):** `256 GB` unified | **`546 GB/s`** | `256` slots | **`22,137` eng (`19,919` E2E) 2× PF** · **`156` MAX SLO** · **`112×` Zero-Copy `1P→1D` RDMA (`155.6 ms`, `103.7×` less stutter)** — [Qwen4-35B-A3B-2x-DGX-Spark](https://github.com/bonellisystems/Qwen4-35B-A3B-2x-DGX-Spark)
+- **4× DGX Spark (`DP=4`, this repo):** `512 GB` unified | **`1,092 GB/s`** | `512` slots | **`308` MAX SLO on BOTH FP16 & INT8 (+20 vs M5U!)** · **`44,122` eng (`39,393` E2E) 4× PF** · **`88.40` IQ / `22/23` Vulcan** — [Qwen4-35B-A3B-4x-DGX-Spark](https://github.com/bonellisystems/Qwen4-35B-A3B-4x-DGX-Spark)
 
 ---
 
@@ -40,8 +42,8 @@
 | **`c=4` Aggregate Decode** | `204.2 tok/s` (`51.0`/stream) | **`597.2 tok/s`** (`679.3` direct, **`0.19s`** p95 TTFT) | **2.92×–3.33×** |
 | **`c=16` Aggregate Decode** | `464.3 tok/s` (`29.0`/stream) | **`1,682.3 tok/s`** (**`125.9` dec/stream**, **`0.24s`** p95 TTFT) | **3.62×** |
 | **`c=128` Concurrent Streams** | — | **`4,149.8 tok/s`** (**`38.4` dec/stream**, **`0.87s`** p95 TTFT) | **SLO PASS** |
-| **`c=304` / `c=308` MAX Goodput SLO** | — | **`4,582.0` (`c=304` FP16) / `4,736.9 tok/s` (`c=308` INT8, `1.97s` p95)** | **Beats M5U `288`!** |
-| **4× Parallel Cold Prefill (`32K` / `64K` / `128K`)** | `3,741–5,123 tok/s` (`TP=4`) | **`35,629 / 36,110 / 33,856`** (`int8`) · **`34,379 / 34,016 / 31,100`** (`fp16`) | **6.95×–7.05×** |
+| **`c=308` MAX Goodput SLO (FP16 & INT8!)** | — | **`4,643.6` (`c=308` pure FP16, `1.91s`) / `4,736.9 tok/s` (`c=308` INT8, `1.97s`)** | **+20 thr vs M5U!** |
+| **4× Parallel Cold Prefill (`16K` / `32K` / `64K` / `128K`)** | `3,741–5,123 tok/s` (`TP=4`) | **`44,122` eng (`38,644 / 39,393 / 36,606` E2E)** · FP16 **`43,252` eng (`37,756` 32K)** | **7.54×–8.61×** |
 | **Cluster Warmup Time** | `162s` | **`22.8s`** | **7.1× faster** |
 | **KV Pool (`FP16` / `INT8`)** | `~262K` shared | **`14.9M` FP16 / `29.8M` INT8 cells** (`512` slots, `256.4 GiB` free) | **57×–114×** |
 
@@ -73,23 +75,23 @@ Measured via `bench/bench_concurrency.py` through our single-endpoint Zero-GIL `
 | `192` | `192/192` | **`4,510.6 tok/s`** (`1.21s`, **Broke 4.5K!**) | **`4,397.4 tok/s`** (`1.22s`) | `23.5 / 22.9` | `28.0 / 27.4` | **PASS / PASS** |
 | `256` | `256/256` | **`4,600.8 tok/s`** (`1.60s`, **`+355` vs W21!**) | **`4,585.2 tok/s`** (`1.64s`) | `17.97 / 17.91` | `21.6 / 21.5` | **PASS / PASS** |
 | `288` | `288/288` | **`4,694.4 tok/s`** (`1.80s`, **`+731` vs M5U!**) | **`4,636.0 tok/s`** (`1.80s`, **`+673` vs M5U!**) | `16.30 / 16.10` | `19.4 / 19.2` | **PASS / PASS** |
-| **`304` (FP16 MAX SLO)** | **`304/304`** | **`4,625.4 tok/s`** (`1.90s`) | **`4,582.0 tok/s`** (`1.93s`) | **`15.22 / 15.07`** | **`18.1 / 18.2`** | **PASS / MAX SLO (+16 M5U)!** |
-| **`308` (INT8 MAX SLO)** | **`308/308`** | **`4,736.9 tok/s`** (`1.97s`) | — | **`15.38`** | **`18.34`** | **MAX SLO (+20 M5U)!** |
-| `312` (INT8 Cliff) | `312/312` | `4,675.1 tok/s` (`1.97s`) | `4,659.3 tok/s` (`1.99s`) | `14.98 / 14.93` | `17.9 / 17.9` | **CLIFF / CLIFF** |
+| **`304`** | **`304/304`** | **`4,639.4 tok/s`** (`1.87s`) | **`4,598.9 tok/s`** (`1.89s`) | **`15.26 / 15.13`** | **`18.3 / 18.1`** | **PASS / PASS** |
+| **`308` (FP16 & INT8 MAX SLO!)** | **`308/308`** | **`4,736.9 tok/s`** (`1.97s`) | **`4,643.6 tok/s`** (`1.91s`!) | **`15.38 / 15.08`** | **`18.34 / 17.93`** | **MAX SLO / MAX SLO (+20 M5U!)** |
+| `312` (Exact Cliff) | `312/312` | `4,675.1 tok/s` (`1.97s`) | `4,677.3 tok/s` (`1.93s`) | `14.98 / 14.99` | `17.9 / 17.8` | **CLIFF / CLIFF** |
 | `316` / `320` | `320/320` | `4,694.5` / `4,726.1` (`2.00s`) | `4,609.5` (`2.07s`) | `14.77 / 14.40` | `17.7 / 17.4` | Over SLO (`0` err) |
 
 ---
 
-## 4× Parallel Cold Prefill, `VulcanBench cii-v4` (`22/23`), Live `1P→1D` RDMA & `voxel-race`
+## 4× Parallel Cold Prefill (`44.1K` Eng!), `VulcanBench cii-v4`, Zero-Copy `1P→1D` RDMA & `voxel-race`
 
-### 4× Parallel Cold Prefill (`bench/bench_parallel_prefill.py`, Wave 22 `96243ddb` — Broke `36K`!)
+### 4× Parallel Cold Prefill (`bench/bench_parallel_prefill.py`, Wave 23 `758d0aa8` — Broke `44.1K` Eng / `39.4K` E2E!)
 
-| Context Rung | Total Prompt Tokens | Per-Spark Tokens | `--kv int8` 4× Agg (W21→W22) | `--kv fp16` 4× Agg (W21→W22) | Recall |
-|---|---:|---:|---:|---:|---:|
-| **16K** | `67,388` | `16,847` | **`34,608.2 tok/s`** (`1.95s`) | **`33,662.6 tok/s`** (`2.00s`) | **4/4 (100%)** |
-| **32K** | `134,876` | `33,719` | **`35,628.7 tok/s`** (`3.79s`, **`6.95×` TP4!**) | **`34,378.9 tok/s`** (`3.92s`, `+3.4%`) | **4/4 (100%)** |
-| **64K** | `270,444` | `67,611` | **`36,110.4 tok/s`** (`7.49s`, **BROKE 36K! `+11.7%`**) | **`34,015.9 tok/s`** (`7.95s`, `+5.2%`) | **4/4 (100%)** |
-| **128K** | `541,584` | `135,396` | **`33,855.8 tok/s`** (`16.00s`, **`+14.9%`**) | **`31,100.4 tok/s`** (`17.41s`, `+5.6%`) | **4/4 (100%)** |
+| Context Rung | Total Prompt Tokens | `--kv int8` E2E Wall (`Engine Sum`) | `--kv fp16` E2E Wall (`Engine Sum`) | Recall |
+|---|---:|---:|---:|---:|
+| **16K** | `67,388` | `31,713` cold (`34,608` W22) · **`44,122` eng!** | `30,859` cold · **`43,252` eng!** | **4/4 (100%)** |
+| **32K** | `134,876` | **`38,643.9`** (`3.49s`, **`7.54×` TP4!**, **`40,643` eng**) | **`37,756.0`** (`3.57s`, **`39,762` eng**) | **4/4 (100%)** |
+| **64K** | `270,444` | **`39,392.6`** (`6.87s`, **`+9.1%`**, **`40,467` eng**) | **`37,274.9`** (`7.26s`, **`38,785` eng**) | **4/4 (100%)** |
+| **128K** | `541,584` | **`36,605.6`** (`14.80s`, **`+8.1%`** vs W22) | **`33,881.5`** (`15.98s`, **`+8.9%`** vs W22) | **4/4 (100%)** |
 
 ### `VulcanBench` `coding-intelligence-index-v4` (`4× DP=4` + Wave 21 `SIM` Epoch-Watermark Compaction -> **`22 / 23 = 95.65%`**)
 
@@ -104,7 +106,7 @@ Evaluated across all `23` autonomous multi-turn software engineering tasks in `c
 
 Each 200G QSFP112 port on DGX Spark is wired in **Socket Direct** mode across two PCIe Gen5 x4 roots (1-PF caps at `13.95 GB/s`). Striping `IBV_WR_RDMA_WRITE` across both PFs in `rdma/kv_rdma_transfer.cpp` with `cudaHostRegister` zero-copy pinning saturates **`24.38–24.51 GB/s` (`98.05%` of physical 200G line rate; `~49.0 GB/s` dual-port)** with `0` target GPU usage and 64-bit checksum verification:
 - **Transport Benchmarks:** `32K` (`2.5 GiB`): **`109.65 ms`** · `128K` (`10 GiB`): **`438.23 ms`** · `256K` (`20 GiB`): **`876.33 ms`** · `512K` (`40 GiB`): **`1,752.52 ms`** · Exact Qwen4 `1M` Hybrid KV+GDN (`21.312 GiB`): **`933.83 ms`** (`>100×` faster than `368s` cold prefill).
-- **Live Real-Model `1P→1D` Bit-Exact Handoff (Wave 22 `96243ddb`):** `STATE_EXPORT` on Prefill Spark → dual-PF CX-7 RDMA (`XXH64 PASS`) → `STATE_IMPORT` on Decode Spark → `RESUME` (`16K` `403.18 MiB` imported in **`128.35 ms`**, `0.2 ms` prompt read, `315 tok/s`; `32K` `743.25 MiB` imported in **`237.00 ms`**, `1.2 ms` prompt read) — **`128 / 128` BIT-EXACT greedy tokens**! See `rdma/1P3D_DISAGGREGATION_BLUEPRINT.md`.
+- **Live Zero-Copy `shm://` `1P→1D` Bit-Exact Handoff (Wave 23 `758d0aa8`):** Persistent `3 GiB` `/dev/shm` slab registered simultaneously in BOTH GPU (`114 GB/s` single-launch `region_copy.cu`) and dual-PF CX-7 (`24.48 GB/s`) slashes `32K` `STATE_EXPORT` **`112×` (`5,679 → 50.5 ms`)**: full E2E handoff **`88.8 ms` (`16K`) / `155.6 ms` (`32K`) / `287.6 ms` (`64K`) / `570.0 ms` (`128K`)**, **`256 / 256` BIT-EXACT** + 1-bit tamper rejection, slashing live decode freeze under `64K` prefill **`103.7×` (`7,649.5 → 73.75 ms`, `0` stutters `>100 ms`, `+45.1%` avg decode!)**! See `rdma/1P3D_DISAGGREGATION_BLUEPRINT.md`.
 
 ### Real-World 8-World Parallel `voxel-race` Topology Scaling (`--thinking low`, `qwen4_router.py`, 1080p60)
 
@@ -185,8 +187,8 @@ The consistent-hash KV-prefix-aware OpenAI + Anthropic (`/v1/messages`) gateway 
 git clone https://github.com/kacper-daftcode/cubit ~/cubit
 cargo build --release --manifest-path ~/cubit/Cargo.toml
 
-# 1b. Build patched Wave 22 GB10 lossless + 0-excluded-TU cubit v6 sm_121 Basalt (`96243ddb`) & sync across nodes over 200G CX-7
-#     Automatically applies 140-file patches/basalt-gb10-dp1-opt.patch & auto-synthesizes ~/cuda-cubit via scripts/setup_cubit_wrapper.sh + scripts/cubit_sass_opt.py
+# 1b. Build patched Wave 23 GB10 lossless + 0-excluded-TU cubit v6 sm_121 Basalt (`758d0aa8`) & sync across nodes over 200G CX-7
+#     Automatically applies 155-file patches/basalt-gb10-dp1-opt.patch & auto-synthesizes ~/cuda-cubit via scripts/setup_cubit_wrapper.sh + scripts/cubit_sass_opt.py
 ./scripts/build_basalt_cubit.sh
 # (Or pass --allow-stock-fallback for the stock-ptxas patched build; keeps ~98-99% of NVFP4 gains, cubit adds +1-2.4% on Q8-IMMA/HMMA prefill)
 python3 -m venv ~/qwen4/basalt/.venv
@@ -220,7 +222,7 @@ cp configs/spark_4x.env.example ~/qwen4/spark_4x.env
 MASTER_ADDR=<head_ip> ./scripts/start_4x_vllm_tp4_roce.sh
 
 # 3. Verify & benchmark
-python3 -m unittest discover -s tests -v                  # 36/36 Python router & Frontier IQ tests
+python3 -m unittest discover -s tests -v                  # 40/40 Python router & Frontier IQ tests
 python3 bench/bench_concurrency.py --backends http://127.0.0.1:8080 --levels 1,4,8,16,32,64,128,192,256,288,304,308,312,320
 python3 bench/bench_parallel_prefill.py --backends http://127.0.0.1:8091,http://<peer2_ip>:8091,http://<peer3_ip>:8091,http://<peer4_ip>:8091 --rungs 16K,32K,64K,128K
 python3 bench/bench_hard_intel_30.py --url http://127.0.0.1:8080/v1/chat/completions --model qwen4-35b-a3b-max

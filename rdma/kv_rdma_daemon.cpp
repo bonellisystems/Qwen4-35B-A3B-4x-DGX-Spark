@@ -48,7 +48,10 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <thread>
 #include <unistd.h>
@@ -226,6 +229,27 @@ void fill_deterministic_state(uint8_t* buf, size_t bytes, uint64_t seed) {
     for (size_t i = n64 * 8; i < bytes; ++i) {
         buf[i] = static_cast<uint8_t>((seed + i) & 0xFFu);
     }
+}
+
+void parallel_prefault(void* ptr, size_t bytes) {
+    unsigned nt = std::clamp<unsigned>(std::thread::hardware_concurrency() / 2, 1u, 8u);
+    if (bytes < (8ULL << 20)) nt = 1;
+    if (nt <= 1) {
+        auto* b = static_cast<volatile uint8_t*>(ptr);
+        for (size_t off = 0; off < bytes; off += 4096) b[off] = 0;
+        return;
+    }
+    std::vector<std::thread> ths;
+    ths.reserve(nt);
+    for (unsigned t = 0; t < nt; ++t) {
+        size_t lo = ((bytes * t) / nt) & ~size_t(4095);
+        size_t hi = (t + 1 == nt) ? bytes : (((bytes * (t + 1)) / nt) & ~size_t(4095));
+        ths.emplace_back([ptr, lo, hi]() {
+            auto* b = static_cast<volatile uint8_t*>(ptr);
+            for (size_t off = lo; off < hi; off += 4096) b[off] = 0;
+        });
+    }
+    for (auto& th : ths) th.join();
 }
 
 // ============================================================================
@@ -411,6 +435,13 @@ std::vector<DiscoveredHca> discover_hcas(const std::vector<std::string>& request
 enum WireTransportKind : uint32_t {
     kWireTransportRdma = 1,
     kWireTransportTcp = 2,
+    kWireTransportRdmaDirect = 3,   // Persistent dual-PF QPs + pre-registered /dev/shm zero-copy slab!
+};
+
+struct WireDirectPushCmd {
+    qwen4_rdma::KvStateHeader state_hdr;
+    uint32_t verify_checksum;
+    uint32_t seq_id;
 };
 
 struct WireHcaInfo {
@@ -645,6 +676,233 @@ struct LandedSession {
     int64_t landed_unix_s = 0;
 };
 
+// ============================================================================
+// Persistent Pre-Registered /dev/shm Direct-RDMA Fabric (Zero-Copy across all PFs!)
+// ============================================================================
+struct DirectHcaCtx {
+    DiscoveredHca info;
+    ibv_context* ctx = nullptr;
+    ibv_pd* pd = nullptr;
+    ibv_mr* mr = nullptr;
+    ~DirectHcaCtx() {
+        if (mr) ibv_dereg_mr(mr);
+        if (pd) ibv_dealloc_pd(pd);
+        if (ctx) ibv_close_device(ctx);
+    }
+};
+
+struct DirectQpGroup {
+    DirectHcaCtx* hca = nullptr; // borrowed from DirectShmFabric
+    std::vector<ibv_cq*> cqs;
+    std::vector<ibv_qp*> qps;
+    std::vector<uint32_t> psns;
+    uint32_t remote_rkey = 0;
+    uint64_t remote_addr = 0;
+
+    ~DirectQpGroup() {
+        for (auto* qp : qps) if (qp) ibv_destroy_qp(qp);
+        for (auto* cq : cqs) if (cq) ibv_destroy_cq(cq);
+    }
+
+    bool init(DirectHcaCtx* h, uint32_t n_qps, uint32_t max_wrs, std::string& err) {
+        hca = h;
+        ibv_device_attr dev_attr{};
+        ibv_query_device(h->ctx, &dev_attr);
+        cqs.resize(n_qps, nullptr);
+        qps.resize(n_qps, nullptr);
+        psns.resize(n_qps, 0);
+        for (uint32_t q = 0; q < n_qps; ++q) {
+            cqs[q] = ibv_create_cq(h->ctx, static_cast<int>(max_wrs * 4 + 64), nullptr, nullptr, 0);
+            if (!cqs[q]) { err = "ibv_create_cq failed (direct)"; return false; }
+            ibv_qp_init_attr qinit{};
+            qinit.send_cq = cqs[q];
+            qinit.recv_cq = cqs[q];
+            qinit.qp_type = IBV_QPT_RC;
+            qinit.sq_sig_all = 0;
+            qinit.cap.max_send_wr = std::min<uint32_t>(max_wrs * 2 + 32, static_cast<uint32_t>(dev_attr.max_qp_wr));
+            qinit.cap.max_recv_wr = 32;
+            qinit.cap.max_send_sge = 1;
+            qinit.cap.max_recv_sge = 1;
+            qps[q] = ibv_create_qp(h->pd, &qinit);
+            if (!qps[q]) { err = "ibv_create_qp failed (direct)"; return false; }
+            ibv_qp_attr attr{};
+            attr.qp_state = IBV_QPS_INIT;
+            attr.pkey_index = 0;
+            attr.port_num = h->info.port_num;
+            attr.qp_access_flags = IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ | IBV_ACCESS_LOCAL_WRITE;
+            if (ibv_modify_qp(qps[q], &attr,
+                              IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) != 0) {
+                err = std::string("ibv_modify_qp(INIT, direct) failed: ") + std::strerror(errno);
+                return false;
+            }
+            psns[q] = static_cast<uint32_t>((0x345600u + q * 31u) & 0xFFFFFFu);
+        }
+        return true;
+    }
+
+    bool connect_qp(uint32_t q, const WireQpInfo& rem, std::string& err) {
+        ibv_device_attr dev_attr{};
+        ibv_query_device(hca->ctx, &dev_attr);
+        uint8_t rd_atom = static_cast<uint8_t>(std::min<int>(16, std::max<int>(1, dev_attr.max_qp_rd_atom)));
+        ibv_qp_attr rtr{};
+        rtr.qp_state = IBV_QPS_RTR;
+        rtr.path_mtu = static_cast<ibv_mtu>(std::min<uint32_t>(static_cast<uint32_t>(hca->info.active_mtu), rem.mtu));
+        rtr.dest_qp_num = rem.qpn;
+        rtr.rq_psn = rem.psn;
+        rtr.max_dest_rd_atomic = rd_atom;
+        rtr.min_rnr_timer = 12;
+        rtr.ah_attr.is_global = 1;
+        rtr.ah_attr.port_num = hca->info.port_num;
+        rtr.ah_attr.sl = 0;
+        rtr.ah_attr.grh.hop_limit = 64;
+        rtr.ah_attr.grh.sgid_index = static_cast<uint8_t>(hca->info.gid_index);
+        rtr.ah_attr.grh.traffic_class = 0;
+        std::memcpy(rtr.ah_attr.grh.dgid.raw, rem.gid, 16);
+        int rtr_mask = IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN |
+                       IBV_QP_RQ_PSN | IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER;
+        if (ibv_modify_qp(qps[q], &rtr, rtr_mask) != 0) {
+            err = std::string("ibv_modify_qp(RTR, direct) failed: ") + std::strerror(errno);
+            return false;
+        }
+        ibv_qp_attr rts{};
+        rts.qp_state = IBV_QPS_RTS;
+        rts.timeout = 14;
+        rts.retry_cnt = 7;
+        rts.rnr_retry = 7;
+        rts.sq_psn = psns[q];
+        rts.max_rd_atomic = rd_atom;
+        int rts_mask = IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT |
+                       IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC;
+        if (ibv_modify_qp(qps[q], &rts, rts_mask) != 0) {
+            err = std::string("ibv_modify_qp(RTS, direct) failed: ") + std::strerror(errno);
+            return false;
+        }
+        remote_rkey = rem.rkey;
+        remote_addr = rem.remote_addr;
+        return true;
+    }
+
+    bool post_imm_recv(uint32_t q, uint64_t wr_id) {
+        ibv_recv_wr rwr{};
+        rwr.wr_id = wr_id;
+        ibv_recv_wr* bad = nullptr;
+        return ibv_post_recv(qps[q], &rwr, &bad) == 0;
+    }
+
+    bool poll_imm_recv(uint32_t q, uint32_t& out_imm, int timeout_ms) {
+        auto t0 = Clock::now();
+        ibv_wc wc{};
+        while (true) {
+            int n = ibv_poll_cq(cqs[q], 1, &wc);
+            if (n < 0) return false;
+            if (n > 0) {
+                if (wc.status != IBV_WC_SUCCESS) return false;
+                if ((wc.wc_flags & IBV_WC_WITH_IMM) != 0) {
+                    out_imm = ntohl(wc.imm_data);
+                    return true;
+                }
+            }
+            if (std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count() > timeout_ms)
+                return false;
+        }
+    }
+};
+
+struct DirectShmFabric {
+    std::string path;
+    int fd = -1;
+    uint8_t* ptr = nullptr;
+    size_t bytes = 0;
+    std::vector<std::unique_ptr<DirectHcaCtx>> hcas;
+
+    ~DirectShmFabric() { release(); }
+    bool active() const { return ptr != nullptr && bytes > 0; }
+
+    void release() {
+        hcas.clear();
+        if (ptr) munmap(ptr, bytes);
+        if (fd >= 0) close(fd);
+        ptr = nullptr;
+        fd = -1;
+        bytes = 0;
+    }
+
+    bool init(const std::string& p, size_t sz, const std::vector<DiscoveredHca>& discovered, std::string& err) {
+        release();
+        path = p;
+        std::error_code ec;
+        auto parent = fs::path(p).parent_path();
+        if (!parent.empty()) fs::create_directories(parent, ec);
+        fd = open(p.c_str(), O_RDWR | O_CREAT, 0666);
+        if (fd < 0) { err = "open direct_shm failed: " + std::string(std::strerror(errno)); return false; }
+        struct stat st{};
+        if (fstat(fd, &st) != 0) { err = "fstat direct_shm failed"; close(fd); fd = -1; return false; }
+        size_t map_sz = std::max<size_t>(sz, static_cast<size_t>(st.st_size));
+        if (static_cast<size_t>(st.st_size) < map_sz) {
+            if (ftruncate(fd, static_cast<off_t>(map_sz)) != 0) {
+                err = "ftruncate direct_shm failed: " + std::string(std::strerror(errno));
+                close(fd); fd = -1; return false;
+            }
+        }
+        void* mp = mmap(nullptr, map_sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (mp == MAP_FAILED || !mp) {
+            err = "mmap direct_shm failed: " + std::string(std::strerror(errno));
+            close(fd); fd = -1; return false;
+        }
+        ptr = static_cast<uint8_t*>(mp);
+        bytes = map_sz;
+        parallel_prefault(ptr, bytes);
+
+        int ndevs = 0;
+        ibv_device** list = ibv_get_device_list(&ndevs);
+        const int access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ;
+        for (const auto& dh : discovered) {
+            ibv_device* target = nullptr;
+            for (int i = 0; i < ndevs; ++i) {
+                if (dh.dev_name == ibv_get_device_name(list[i])) { target = list[i]; break; }
+            }
+            if (!target) continue;
+            auto hc = std::make_unique<DirectHcaCtx>();
+            hc->info = dh;
+            hc->ctx = ibv_open_device(target);
+            if (!hc->ctx) { err = "ibv_open_device failed on " + dh.dev_name; ibv_free_device_list(list); release(); return false; }
+            hc->pd = ibv_alloc_pd(hc->ctx);
+            if (!hc->pd) { err = "ibv_alloc_pd failed on " + dh.dev_name; ibv_free_device_list(list); release(); return false; }
+            hc->mr = ibv_reg_mr(hc->pd, ptr, bytes, access);
+            if (!hc->mr) {
+                err = "ibv_reg_mr(direct_shm) failed on " + dh.dev_name + ": " + std::strerror(errno);
+                ibv_free_device_list(list); release(); return false;
+            }
+            hcas.push_back(std::move(hc));
+        }
+        if (list) ibv_free_device_list(list);
+        return true;
+    }
+
+    DirectHcaCtx* find_hca(const std::string& dev_name) const {
+        for (const auto& h : hcas) if (h->info.dev_name == dev_name) return h.get();
+        return nullptr;
+    }
+};
+
+struct PersistentDirectPeer {
+    std::string key;
+    int cfd = -1;
+    uint32_t num_links = 0;
+    uint32_t qps_per_link = 4;
+    uint32_t max_inflight = 16;
+    uint64_t chunk_bytes = 4ULL * 1024ULL * 1024ULL;
+    uint64_t remote_slab_bytes = 0;
+    std::string link_map;
+    std::vector<std::unique_ptr<DirectQpGroup>> links;
+    uint32_t seq_id = 1;
+
+    ~PersistentDirectPeer() {
+        links.clear();
+        if (cfd >= 0) close(cfd);
+    }
+};
+
 struct DaemonState {
     std::string shm_dir = "/tmp/qwen4_rdma";
     MemMode mem_mode = MemMode::kPinned;
@@ -653,6 +911,10 @@ struct DaemonState {
     uint16_t rdma_port = 18520;
     uint16_t ctrl_port = 18521;
     uint64_t default_slab_mib = 256;
+    DirectShmFabric direct_shm;
+
+    std::mutex peer_mu;
+    std::unordered_map<std::string, std::unique_ptr<PersistentDirectPeer>> direct_peers;
 
     std::mutex mu;
     std::unordered_map<uint64_t, LandedSession> sessions;
@@ -1274,7 +1536,460 @@ bool execute_push(const PushOptions& opt, std::string& json_out, std::string& er
 }
 
 // ============================================================================
-// Daemon Incoming Push Handler (RDMA + TCP)
+// Zero-Copy Persistent Dual-PF Direct-SHM RDMA Push (0 MR reg, 0 QP setup, 0 file copy!)
+// ============================================================================
+bool blast_direct_rdma(const std::vector<std::unique_ptr<DirectQpGroup>>& links,
+                       uint8_t* base_ptr, uint64_t total_bytes, uint64_t chunk_bytes,
+                       uint32_t qps_per_link, uint32_t max_inflight, uint32_t imm_tag,
+                       double& out_rdma_s) {
+    const uint32_t num_links = static_cast<uint32_t>(links.size());
+    std::vector<uint64_t> link_off(num_links, 0);
+    std::vector<uint64_t> link_len(num_links, 0);
+    // Split total_bytes evenly across Socket-Direct PFs on 4 KiB page boundaries
+    uint64_t cur = 0;
+    for (uint32_t l = 0; l < num_links; ++l) {
+        link_off[l] = cur;
+        if (l + 1 == num_links) {
+            link_len[l] = total_bytes - cur;
+        } else {
+            uint64_t share = ((total_bytes - cur) / (num_links - l) + 4095ULL) & ~4095ULL;
+            share = std::min<uint64_t>(share, total_bytes - cur);
+            link_len[l] = share;
+        }
+        cur += link_len[l];
+    }
+
+    std::atomic<bool> transfer_err{false};
+    std::atomic<uint32_t> ready_threads{0};
+    std::atomic<bool> go{false};
+    std::vector<std::thread> workers;
+    workers.reserve(num_links);
+
+    for (uint32_t l = 0; l < num_links; ++l) {
+        workers.emplace_back([&, l]() {
+            DirectQpGroup& lk = *links[l];
+            const uint64_t base_off = link_off[l];
+            const uint64_t total_l = link_len[l];
+            const uint64_t n_chunks = (total_l + chunk_bytes - 1ULL) / chunk_bytes;
+            std::vector<uint32_t> inflight(qps_per_link, 0);
+
+            ready_threads.fetch_add(1, std::memory_order_release);
+            while (!go.load(std::memory_order_acquire)) {}
+            if (total_l == 0) return;
+
+            uint64_t next_chunk = 0;
+            uint64_t total_completed = 0;
+            ibv_wc wcs[32];
+
+            while (total_completed < n_chunks && !transfer_err.load(std::memory_order_relaxed)) {
+                for (uint32_t q = 0; q < qps_per_link && next_chunk < n_chunks; ++q) {
+                    while (inflight[q] < max_inflight && next_chunk < n_chunks) {
+                        uint64_t rel = next_chunk * chunk_bytes;
+                        uint64_t len = std::min<uint64_t>(chunk_bytes, total_l - rel);
+                        uint64_t abs_off = base_off + rel;
+
+                        ibv_sge sge{};
+                        sge.addr = reinterpret_cast<uint64_t>(base_ptr + abs_off);
+                        sge.length = static_cast<uint32_t>(len);
+                        sge.lkey = lk.hca->mr->lkey;
+
+                        ibv_send_wr wr{};
+                        wr.wr_id = next_chunk;
+                        wr.sg_list = &sge;
+                        wr.num_sge = 1;
+                        wr.opcode = IBV_WR_RDMA_WRITE;
+                        wr.send_flags = IBV_SEND_SIGNALED;
+                        wr.wr.rdma.remote_addr = lk.remote_addr + abs_off;
+                        wr.wr.rdma.rkey = lk.remote_rkey;
+
+                        ibv_send_wr* bad = nullptr;
+                        if (ibv_post_send(lk.qps[q], &wr, &bad) != 0) {
+                            transfer_err.store(true, std::memory_order_relaxed);
+                            return;
+                        }
+                        ++inflight[q];
+                        ++next_chunk;
+                    }
+                }
+                for (uint32_t q = 0; q < qps_per_link; ++q) {
+                    if (inflight[q] == 0) continue;
+                    int n = ibv_poll_cq(lk.cqs[q], 32, wcs);
+                    if (n < 0) { transfer_err.store(true, std::memory_order_relaxed); return; }
+                    for (int i = 0; i < n; ++i) {
+                        if (wcs[i].status != IBV_WC_SUCCESS) {
+                            transfer_err.store(true, std::memory_order_relaxed);
+                            return;
+                        }
+                        --inflight[q];
+                        ++total_completed;
+                    }
+                }
+            }
+        });
+    }
+
+    while (ready_threads.load(std::memory_order_acquire) < num_links) std::this_thread::yield();
+    auto t0 = Clock::now();
+    go.store(true, std::memory_order_release);
+    for (auto& th : workers) th.join();
+
+    if (!transfer_err.load()) {
+        // Every link write has completed locally (acked by remote RNIC) -> signal completion via WRITE_WITH_IMM!
+        ibv_send_wr imm_wr{};
+        imm_wr.wr_id = 0xFFFFFFFFULL;
+        imm_wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
+        imm_wr.send_flags = IBV_SEND_SIGNALED;
+        imm_wr.imm_data = htonl(imm_tag);
+        imm_wr.wr.rdma.remote_addr = links[0]->remote_addr;
+        imm_wr.wr.rdma.rkey = links[0]->remote_rkey;
+        ibv_send_wr* bad = nullptr;
+        if (ibv_post_send(links[0]->qps[0], &imm_wr, &bad) != 0) {
+            transfer_err.store(true);
+        } else {
+            ibv_wc wc{};
+            while (true) {
+                int n = ibv_poll_cq(links[0]->cqs[0], 1, &wc);
+                if (n < 0) { transfer_err.store(true); break; }
+                if (n > 0) {
+                    if (wc.status != IBV_WC_SUCCESS) transfer_err.store(true);
+                    break;
+                }
+            }
+        }
+    }
+    out_rdma_s = std::chrono::duration<double>(Clock::now() - t0).count();
+    return !transfer_err.load();
+}
+
+std::unique_ptr<PersistentDirectPeer> connect_direct_peer(
+    DaemonState& ds, const std::string& host, uint16_t port,
+    uint32_t qps_per_link, uint32_t max_inflight, uint64_t chunk_bytes, int max_links, std::string& err) {
+    if (!ds.direct_shm.active() || ds.direct_shm.hcas.empty()) {
+        err = "local direct_shm fabric not initialized";
+        return nullptr;
+    }
+    int cfd = connect_tcp(host, port);
+    if (cfd < 0) { err = "TCP connect failed to " + host + ":" + std::to_string(port); return nullptr; }
+
+    uint32_t n_srv = 0;
+    if (!recv_all(cfd, &n_srv, sizeof(n_srv)) || n_srv == 0 || n_srv > 32) {
+        err = "failed to read peer HCA inventory"; close(cfd); return nullptr;
+    }
+    std::vector<WireHcaInfo> srv_hcas(n_srv);
+    if (!recv_all(cfd, srv_hcas.data(), n_srv * sizeof(WireHcaInfo))) {
+        err = "failed to read peer HCA list"; close(cfd); return nullptr;
+    }
+
+    struct Pair { DirectHcaCtx* local; uint32_t srv_idx; std::string srv_name; };
+    std::vector<Pair> pairs;
+    std::vector<bool> srv_used(n_srv, false);
+    for (const auto& lh : ds.direct_shm.hcas) {
+        if (lh->info.subnet24 == 0) continue;
+        for (uint32_t si = 0; si < n_srv; ++si) {
+            if (!srv_used[si] && srv_hcas[si].subnet24 == lh->info.subnet24) {
+                pairs.push_back({lh.get(), si, srv_hcas[si].dev_name});
+                srv_used[si] = true;
+                break;
+            }
+        }
+    }
+    if (pairs.empty()) {
+        size_t m = std::min<size_t>(ds.direct_shm.hcas.size(), n_srv);
+        for (size_t i = 0; i < m; ++i) pairs.push_back({ds.direct_shm.hcas[i].get(), static_cast<uint32_t>(i), srv_hcas[i].dev_name});
+    }
+    if (max_links > 0 && pairs.size() > static_cast<size_t>(max_links)) pairs.resize(static_cast<size_t>(max_links));
+    if (pairs.empty()) { err = "no matching RoCEv2 HCA pairs"; close(cfd); return nullptr; }
+
+    const uint32_t num_links = static_cast<uint32_t>(pairs.size());
+    WirePushRequest req{};
+    std::memcpy(req.state_hdr.magic, qwen4_rdma::kWireMagic, 8);
+    req.state_hdr.version = qwen4_rdma::kWireVersion;
+    req.transport_kind = kWireTransportRdmaDirect;
+    req.num_links = num_links;
+    req.qps_per_link = qps_per_link;
+    req.max_inflight_wrs = max_inflight;
+    req.slab_bytes = ds.direct_shm.bytes;
+    req.chunk_bytes = chunk_bytes;
+    req.materialize_shm = 0;
+    req.verify_checksum = 1;
+
+    std::vector<uint32_t> srv_indices(num_links);
+    for (uint32_t l = 0; l < num_links; ++l) srv_indices[l] = pairs[l].srv_idx;
+    if (!send_all(cfd, &req, sizeof(req)) || !send_all(cfd, srv_indices.data(), num_links * sizeof(uint32_t))) {
+        err = "failed to send direct RDMA setup request"; close(cfd); return nullptr;
+    }
+
+    uint32_t srv_ok = 0;
+    uint64_t remote_slab_bytes = 0;
+    if (!recv_all(cfd, &srv_ok, sizeof(srv_ok)) || srv_ok != 1 ||
+        !recv_all(cfd, &remote_slab_bytes, sizeof(remote_slab_bytes))) {
+        err = "peer rejected direct RDMA setup (is --direct-shm enabled on peer?)"; close(cfd); return nullptr;
+    }
+
+    auto peer = std::make_unique<PersistentDirectPeer>();
+    peer->key = host + ":" + std::to_string(port);
+    peer->cfd = cfd;
+    peer->num_links = num_links;
+    peer->qps_per_link = qps_per_link;
+    peer->max_inflight = max_inflight;
+    peer->chunk_bytes = chunk_bytes;
+    peer->remote_slab_bytes = remote_slab_bytes;
+
+    for (uint32_t l = 0; l < num_links; ++l) {
+        if (l > 0) peer->link_map += "+";
+        peer->link_map += pairs[l].local->info.dev_name + "->" + pairs[l].srv_name;
+        auto grp = std::make_unique<DirectQpGroup>();
+        if (!grp->init(pairs[l].local, qps_per_link, max_inflight, err)) return nullptr;
+        peer->links.push_back(std::move(grp));
+    }
+
+    const size_t total_qps = static_cast<size_t>(num_links) * qps_per_link;
+    std::vector<WireQpInfo> srv_qps(total_qps), cli_qps(total_qps);
+    if (!recv_all(cfd, srv_qps.data(), total_qps * sizeof(WireQpInfo))) {
+        err = "failed to receive peer direct QPs"; return nullptr;
+    }
+    for (uint32_t l = 0; l < num_links; ++l) {
+        for (uint32_t q = 0; q < qps_per_link; ++q) {
+            auto& w = cli_qps[static_cast<size_t>(l) * qps_per_link + q];
+            w.link_idx = l;
+            w.qp_idx = q;
+            w.qpn = peer->links[l]->qps[q]->qp_num;
+            w.psn = peer->links[l]->psns[q];
+            w.rkey = peer->links[l]->hca->mr->rkey;
+            w.mtu = static_cast<uint32_t>(peer->links[l]->hca->info.active_mtu);
+            w.remote_addr = reinterpret_cast<uint64_t>(ds.direct_shm.ptr);
+            std::memcpy(w.gid, peer->links[l]->hca->info.gid.raw, 16);
+        }
+    }
+    if (!send_all(cfd, cli_qps.data(), total_qps * sizeof(WireQpInfo))) {
+        err = "failed to send client direct QPs"; return nullptr;
+    }
+    for (size_t i = 0; i < total_qps; ++i) {
+        if (!peer->links[srv_qps[i].link_idx]->connect_qp(srv_qps[i].qp_idx, srv_qps[i], err)) return nullptr;
+    }
+    uint32_t srv_ready = 0;
+    if (!recv_all(cfd, &srv_ready, sizeof(srv_ready)) || srv_ready != 1) {
+        err = "peer direct QP RTS handshake failed"; return nullptr;
+    }
+    return peer;
+}
+
+bool execute_direct_push(DaemonState& ds, const PushOptions& opt, std::string& json_out, std::string& err_out) {
+    if (!ds.direct_shm.active()) { err_out = "direct_shm not configured"; return false; }
+    auto t_wall0 = Clock::now();
+    std::atomic_thread_fence(std::memory_order_acquire);
+    qwen4_rdma::KvStateHeader hdr{};
+    std::memcpy(&hdr, ds.direct_shm.ptr, sizeof(hdr));
+    if (!qwen4_rdma::validate_header(hdr, err_out)) return false;
+    if (opt.session_id != 0 && opt.session_id != hdr.session_id) {
+        hdr.session_id = opt.session_id;
+        hdr.header_xxh64 = qwen4_rdma::compute_header_xxh64(hdr);
+        std::memcpy(ds.direct_shm.ptr, &hdr, sizeof(hdr));
+    }
+    const uint64_t total_file_bytes = sizeof(hdr) + hdr.total_payload_bytes;
+    if (total_file_bytes > ds.direct_shm.bytes) {
+        err_out = "state exceeds local direct_shm slab size";
+        return false;
+    }
+
+    std::lock_guard<std::mutex> plk(ds.peer_mu);
+    const std::string pkey = opt.peer + ":" + std::to_string(opt.rdma_port);
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        auto it = ds.direct_peers.find(pkey);
+        if (it == ds.direct_peers.end() || !it->second) {
+            auto p = connect_direct_peer(ds, opt.peer, opt.rdma_port, opt.qps_per_link,
+                                         opt.max_inflight, opt.chunk_mib * 1024ULL * 1024ULL, opt.max_links, err_out);
+            if (!p) return false;
+            it = ds.direct_peers.emplace(pkey, std::move(p)).first;
+        }
+        PersistentDirectPeer& peer = *it->second;
+        if (total_file_bytes > peer.remote_slab_bytes) {
+            err_out = "state exceeds remote direct_shm slab size";
+            return false;
+        }
+        WireDirectPushCmd cmd{};
+        cmd.state_hdr = hdr;
+        cmd.verify_checksum = opt.verify ? 1u : 0u;
+        cmd.seq_id = peer.seq_id++;
+
+        WireWindowReady wrdy{};
+        if (!send_all(peer.cfd, &cmd, sizeof(cmd)) || !recv_all(peer.cfd, &wrdy, sizeof(wrdy)) || wrdy.ok != 1) {
+            ds.direct_peers.erase(it);
+            if (attempt == 0) continue; // transparently reconnect once if peer restarted
+            err_out = "direct RDMA peer disconnected during ready handshake";
+            return false;
+        }
+
+        const uint32_t imm_tag = static_cast<uint32_t>((hdr.session_id & 0xFFFFFFFFu) ^ cmd.seq_id);
+        double rdma_s = 0.0;
+        if (!blast_direct_rdma(peer.links, ds.direct_shm.ptr, total_file_bytes, peer.chunk_bytes,
+                               peer.qps_per_link, peer.max_inflight, imm_tag, rdma_s)) {
+            ds.direct_peers.erase(it);
+            err_out = "direct RDMA WRITE failed";
+            return false;
+        }
+
+        WirePushResult res{};
+        if (!recv_all(peer.cfd, &res, sizeof(res))) {
+            ds.direct_peers.erase(it);
+            err_out = "failed to receive direct RDMA push result";
+            return false;
+        }
+
+        const double wall_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_wall0).count();
+        const double gb = static_cast<double>(total_file_bytes) / 1e9;
+        const double bw_gb_s = (rdma_s > 0.0) ? gb / rdma_s : 0.0;
+        const double bw_gbit_s = (rdma_s > 0.0) ? (static_cast<double>(total_file_bytes) * 8.0 / 1e9) / rdma_s : 0.0;
+        const bool pass = (res.ok == 1) && (res.imm_matched == 1) && (!opt.verify || res.actual_crc64 == hdr.payload_xxh64);
+
+        std::ostringstream os;
+        os << "{\"label\":\"" << opt.label << "\",\"transport\":\"rdma_direct\","
+           << "\"mem_mode\":\"direct_shm\",\"gpu_accessible\":true,"
+           << "\"links\":" << peer.num_links << ",\"link_map\":\"" << peer.link_map << "\","
+           << "\"session_id\":\"" << hex16(hdr.session_id) << "\","
+           << "\"n_pos\":" << hdr.n_pos << ",\"kv_dtype\":\"" << qwen4_rdma::kv_dtype_name(hdr.kv_dtype) << "\","
+           << "\"running_state_bytes\":" << hdr.running_state_bytes << ","
+           << "\"total_payload_bytes\":" << hdr.total_payload_bytes << ","
+           << "\"latency_ms\":" << (rdma_s * 1000.0) << ","
+           << "\"wall_ms\":" << wall_ms << ","
+           << "\"bw_gb_s\":" << bw_gb_s << ","
+           << "\"bw_gbit_s\":" << bw_gbit_s << ","
+           << "\"imm_matched\":" << (res.imm_matched ? "true" : "false") << ","
+           << "\"expected_crc64\":\"" << hex16(hdr.payload_xxh64) << "\","
+           << "\"actual_crc64\":\"" << hex16(res.actual_crc64) << "\","
+           << "\"verify_ms\":" << (static_cast<double>(res.verify_us) / 1000.0) << ","
+           << "\"shm_write_ms\":0.0,"
+           << "\"shm_path\":\"" << res.shm_path << "\","
+           << "\"checksum\":\"" << (pass ? "PASS" : "FAIL") << "\"}";
+        json_out = os.str();
+        if (!pass) err_out = res.error[0] ? res.error : "direct RDMA verify or IMM mismatch";
+        return pass;
+    }
+    return false;
+}
+
+void serve_direct_connection(int cfd, const WirePushRequest& req, DaemonState& ds) {
+    if (!ds.direct_shm.active() || req.num_links == 0 || req.num_links > 16) {
+        uint32_t nok = 0; send_all(cfd, &nok, sizeof(nok)); close(cfd); return;
+    }
+    std::vector<uint32_t> selected_hca(req.num_links);
+    if (!recv_all(cfd, selected_hca.data(), req.num_links * sizeof(uint32_t))) { close(cfd); return; }
+
+    std::vector<std::unique_ptr<DirectQpGroup>> links;
+    std::string lerr;
+    bool init_ok = true;
+    for (uint32_t l = 0; l < req.num_links; ++l) {
+        if (selected_hca[l] >= ds.hcas.size()) { init_ok = false; break; }
+        DirectHcaCtx* hc = ds.direct_shm.find_hca(ds.hcas[selected_hca[l]].dev_name);
+        if (!hc) { init_ok = false; break; }
+        auto grp = std::make_unique<DirectQpGroup>();
+        if (!grp->init(hc, req.qps_per_link, req.max_inflight_wrs, lerr)) { init_ok = false; break; }
+        links.push_back(std::move(grp));
+    }
+    uint32_t status_ok = init_ok ? 1u : 0u;
+    uint64_t local_slab_bytes = ds.direct_shm.bytes;
+    send_all(cfd, &status_ok, sizeof(status_ok));
+    if (!init_ok || !send_all(cfd, &local_slab_bytes, sizeof(local_slab_bytes))) { close(cfd); return; }
+
+    const size_t total_qps = static_cast<size_t>(req.num_links) * req.qps_per_link;
+    std::vector<WireQpInfo> srv_qps(total_qps), cli_qps(total_qps);
+    for (uint32_t l = 0; l < req.num_links; ++l) {
+        for (uint32_t q = 0; q < req.qps_per_link; ++q) {
+            auto& w = srv_qps[static_cast<size_t>(l) * req.qps_per_link + q];
+            w.link_idx = l;
+            w.qp_idx = q;
+            w.qpn = links[l]->qps[q]->qp_num;
+            w.psn = links[l]->psns[q];
+            w.rkey = links[l]->hca->mr->rkey;
+            w.mtu = static_cast<uint32_t>(links[l]->hca->info.active_mtu);
+            w.remote_addr = reinterpret_cast<uint64_t>(ds.direct_shm.ptr);
+            std::memcpy(w.gid, links[l]->hca->info.gid.raw, 16);
+        }
+    }
+    if (!send_all(cfd, srv_qps.data(), total_qps * sizeof(WireQpInfo)) ||
+        !recv_all(cfd, cli_qps.data(), total_qps * sizeof(WireQpInfo))) { close(cfd); return; }
+    bool conn_ok = true;
+    for (size_t i = 0; i < total_qps; ++i) {
+        if (!links[cli_qps[i].link_idx]->connect_qp(cli_qps[i].qp_idx, cli_qps[i], lerr)) { conn_ok = false; break; }
+    }
+    uint32_t ready = conn_ok ? 1u : 0u;
+    send_all(cfd, &ready, sizeof(ready));
+    if (!conn_ok) { close(cfd); return; }
+
+    // Persistent zero-copy receive loop over the connected QPs!
+    while (!g_stop.load(std::memory_order_relaxed)) {
+        WireDirectPushCmd cmd{};
+        if (!recv_all(cfd, &cmd, sizeof(cmd))) break;
+        std::string verr;
+        const uint64_t total_file = sizeof(cmd.state_hdr) + cmd.state_hdr.total_payload_bytes;
+        bool ok = qwen4_rdma::validate_header(cmd.state_hdr, verr) &&
+                  total_file <= ds.direct_shm.bytes &&
+                  links[0]->post_imm_recv(0, cmd.seq_id);
+        WireWindowReady wrdy{ok ? 1u : 0u, cmd.seq_id, total_file};
+        if (!send_all(cfd, &wrdy, sizeof(wrdy))) break;
+        if (!ok) continue;
+
+        auto t0 = Clock::now();
+        const uint32_t expected_tag = static_cast<uint32_t>((cmd.state_hdr.session_id & 0xFFFFFFFFu) ^ cmd.seq_id);
+        uint32_t got_imm = 0;
+        const bool imm_ok = links[0]->poll_imm_recv(0, got_imm, 30000) && (got_imm == expected_tag);
+        double wire_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        std::atomic_thread_fence(std::memory_order_acquire);
+
+        uint64_t actual_crc = cmd.state_hdr.payload_xxh64;
+        uint64_t verify_us = 0;
+        bool crc_ok = imm_ok;
+        if (imm_ok && cmd.verify_checksum) {
+            auto vt0 = Clock::now();
+            actual_crc = qwen4_rdma::xxh64_bytes(
+                ds.direct_shm.ptr + sizeof(cmd.state_hdr),
+                static_cast<size_t>(cmd.state_hdr.total_payload_bytes),
+                0x517cc1b727220a95ULL);
+            verify_us = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - vt0).count());
+            crc_ok = (actual_crc == cmd.state_hdr.payload_xxh64);
+        }
+        std::atomic_thread_fence(std::memory_order_release);
+
+        WirePushResult res{};
+        res.ok = crc_ok ? 1u : 0u;
+        res.imm_matched = imm_ok ? 1u : 0u;
+        res.imm_received = got_imm;
+        res.actual_crc64 = actual_crc;
+        res.verify_us = verify_us;
+        res.shm_write_us = 0;
+        std::string shm_uri = "shm://" + ds.direct_shm.path;
+        std::snprintf(res.shm_path, sizeof(res.shm_path), "%s", shm_uri.c_str());
+        if (!crc_ok) {
+            std::snprintf(res.error, sizeof(res.error), "%s",
+                          imm_ok ? "direct RDMA payload xxh64 mismatch" : "direct RDMA IMM timeout/mismatch");
+        }
+        if (!send_all(cfd, &res, sizeof(res))) break;
+
+        if (crc_ok) {
+            LandedSession ls{};
+            ls.hdr = cmd.state_hdr;
+            ls.shm_path = shm_uri;
+            ls.transport = "rdma_direct";
+            ls.mem_mode = "direct_shm";
+            ls.transfer_ms = wire_ms;
+            ls.bw_gb_s = (wire_ms > 0.0) ? (static_cast<double>(total_file) / 1e9) / (wire_ms / 1000.0) : 0.0;
+            ls.checksum_ok = true;
+            ls.imm_ok = imm_ok;
+            ls.materialized = true;
+            ls.landed_unix_s = unix_now_s();
+            std::lock_guard<std::mutex> lk(ds.mu);
+            ds.sessions[ls.hdr.session_id] = std::move(ls);
+            ++ds.total_sessions_rx;
+            ds.total_bytes_rx += total_file;
+        }
+    }
+    close(cfd);
+}
+
+// ============================================================================
+// Daemon Incoming Push Handler (RDMA + Direct-SHM RDMA + TCP)
 // ============================================================================
 void handle_push_connection(int cfd, DaemonState& ds) {
     int nd = 1;
@@ -1298,10 +2013,14 @@ void handle_push_connection(int cfd, DaemonState& ds) {
         return;
     }
 
-    // 2) Receive push request and validate QKVRDMA1 header fail-closed
+    // 2) Receive push request — persistent direct-SHM channels validate headers per push command!
     WirePushRequest req{};
     if (!recv_all(cfd, &req, sizeof(req))) {
         close(cfd);
+        return;
+    }
+    if (req.transport_kind == kWireTransportRdmaDirect) {
+        std::thread([cfd, req, &ds]() { serve_direct_connection(cfd, req, ds); }).detach();
         return;
     }
     std::string verr;
@@ -1667,6 +2386,8 @@ void run_http_ctrl(DaemonState& ds) {
                << "\"mem_mode\":\"" << mem_mode_name(ds.mem_mode) << "\","
                << "\"rdma_port\":" << ds.rdma_port << ",\"ctrl_port\":" << ds.ctrl_port << ","
                << "\"shm_dir\":\"" << ds.shm_dir << "\","
+               << "\"direct_shm_path\":\"" << ds.direct_shm.path << "\","
+               << "\"direct_shm_mib\":" << (ds.direct_shm.bytes >> 20) << ","
                << "\"hca_count\":" << ds.hcas.size() << ","
                << "\"active_sessions\":" << ds.sessions.size() << ","
                << "\"total_sessions_rx\":" << ds.total_sessions_rx << ","
@@ -1708,7 +2429,7 @@ void run_http_ctrl(DaemonState& ds) {
                         found = true;
                     }
                 }
-                if (found && !to_rm.empty()) {
+                if (found && !to_rm.empty() && to_rm.rfind("shm://", 0) != 0 && to_rm != ds.direct_shm.path) {
                     std::error_code ec;
                     fs::remove(to_rm, ec);
                 }
@@ -1728,9 +2449,20 @@ void run_http_ctrl(DaemonState& ds) {
             if (!sid_s.empty()) parse_u64_auto(sid_s, po.session_id);
             po.slab_mib = ds.default_slab_mib;
             po.mem_mode = ds.mem_mode;
+            po.verify = (extract_json_u64(body, "verify", 1) != 0);
+            const bool want_direct =
+                (extract_json_u64(body, "direct_shm", 0) != 0) ||
+                (ds.direct_shm.active() &&
+                 (po.state_file == ds.direct_shm.path || po.state_file == ("shm://" + ds.direct_shm.path)));
             std::string jout, perr;
-            if (po.peer.empty() || po.state_file.empty()) {
+            if (po.peer.empty() || (!want_direct && po.state_file.empty())) {
                 send_http_json(cfd, 400, "Bad Request", "{\"error\":\"peer and state_file required\"}");
+            } else if (want_direct && po.transport == "rdma") {
+                if (execute_direct_push(ds, po, jout, perr)) {
+                    send_http_json(cfd, 200, "OK", jout);
+                } else {
+                    send_http_json(cfd, 502, "Bad Gateway", "{\"error\":\"" + perr + "\"}");
+                }
             } else if (execute_push(po, jout, perr)) {
                 send_http_json(cfd, 200, "OK", jout);
             } else {
@@ -1806,6 +2538,8 @@ int main(int argc, char** argv) {
     uint16_t rdma_port = 18520;
     uint16_t ctrl_port = 18521;
     std::string shm_dir = "/tmp/qwen4_rdma";
+    std::string direct_shm_path;
+    uint64_t direct_shm_mib = 3072;
     bool once = false;
 
     PushOptions po{};
@@ -1820,6 +2554,8 @@ int main(int argc, char** argv) {
             po.rdma_port = rdma_port;
         } else if (a == "--ctrl-port") ctrl_port = static_cast<uint16_t>(std::stoi(val()));
         else if (a == "--shm-dir") shm_dir = val();
+        else if (a == "--direct-shm") direct_shm_path = val();
+        else if (a == "--direct-shm-mib") direct_shm_mib = std::strtoull(val().c_str(), nullptr, 10);
         else if (a == "--devs") devs_csv = val();
         else if (a == "--gid-index") { forced_gid = std::stoi(val()); po.forced_gid = forced_gid; }
         else if (a == "--transport") po.transport = val();
@@ -1892,6 +2628,19 @@ int main(int argc, char** argv) {
         if (ds.hcas.empty()) {
             std::cerr << "[daemon] No active RoCEv2 HCAs found (use --transport tcp for loopback).\n";
             return 1;
+        }
+        if (!direct_shm_path.empty()) {
+            std::string derr;
+            auto dt0 = Clock::now();
+            if (!ds.direct_shm.init(direct_shm_path, direct_shm_mib * 1024ULL * 1024ULL, ds.hcas, derr)) {
+                std::cerr << "[daemon] direct_shm init failed: " << derr << "\n";
+                return 1;
+            }
+            double dms = std::chrono::duration<double, std::milli>(Clock::now() - dt0).count();
+            std::cerr << "[daemon] direct_shm ready path=" << ds.direct_shm.path
+                      << " mib=" << (ds.direct_shm.bytes >> 20)
+                      << " registered_hcas=" << ds.direct_shm.hcas.size()
+                      << " init_ms=" << dms << std::endl;
         }
     }
 

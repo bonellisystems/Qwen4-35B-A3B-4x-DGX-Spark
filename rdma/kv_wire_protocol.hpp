@@ -2,7 +2,7 @@
 // Wire Container & Checksum Library for 1P+3D ConnectX-7 RDMA Disaggregation.
 //
 // Matches Basalt's live QfnSession / ConversationKv / RunningState layout byte-for-byte:
-//   - src/models/qwen4exp/serve/qfn_slots.cpp      (QfnEngine::slot_running_state, slot_save_cells)
+//   - src/models/qwen4exp/serve/qfn_slots.cpp      (QfnEngine::slot_running_state, slot_save_cells, slot_direct_state_desc)
 //   - src/models/qwen4exp/conversation/conversation_state.cpp   (GDN + PLE + QSA indexer running state)
 //   - src/models/qwen4exp/conversation/conversation_snapshot.cpp (QSA KV + scales + idx_pooled)
 //   - include/basalt/models/qwen4exp/shape.hpp     (kA3b: embd=2048, heads=16, gdn_v=32, idx_dim=128)
@@ -81,9 +81,9 @@ struct Qwen4Geometry {
 };
 
 // ============================================================================
-// Canonical Streaming XXH64 (100% chunk-size independent!)
+// Canonical Streaming XXH64 (100% chunk-size independent, prefetched 4x unroll)
 // Produces bit-identical 64-bit digests whether fed 1 byte, 16 MiB Basalt
-// ConversationBuffer segments, 64 MiB TCP reads, or 256 MiB dual-PF RDMA slabs.
+// ConversationBuffer segments, 64 MiB TCP reads, or 3 GiB direct-SHM slabs.
 // ============================================================================
 inline constexpr uint64_t kXxhP1 = 11400714785074694791ULL;
 inline constexpr uint64_t kXxhP2 = 14029467366897019727ULL;
@@ -126,6 +126,16 @@ public:
             process_stripe(mem_);
             p += fill;
             mem_size_ = 0;
+        }
+        while (p + 128 <= end) {
+#if defined(__GNUC__) || defined(__clang__)
+            if (static_cast<size_t>(end - p) >= 640) __builtin_prefetch(p + 512, 0, 0);
+#endif
+            process_stripe(p);
+            process_stripe(p + 32);
+            process_stripe(p + 64);
+            process_stripe(p + 96);
+            p += 128;
         }
         while (p + 32 <= end) {
             process_stripe(p);

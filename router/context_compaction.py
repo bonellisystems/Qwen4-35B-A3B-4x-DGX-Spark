@@ -54,6 +54,8 @@ class CompactionConfig:
     max_compacted_chars: int = 2_400
     compact_old_reasoning: bool = True
     recompact_min_new_turns: int = 20
+    preserve_recent_failure_tools: int = 2
+    max_failure_tool_chars: int = 3_600
 
     @classmethod
     def from_override(cls, override: Any = None) -> "CompactionConfig":
@@ -72,6 +74,8 @@ class CompactionConfig:
             "max_line_chars",
             "max_compacted_chars",
             "recompact_min_new_turns",
+            "preserve_recent_failure_tools",
+            "max_failure_tool_chars",
         ):
             if name in override and override[name] is not None:
                 try:
@@ -268,9 +272,27 @@ def _trim_line(line: str, max_chars: int) -> str:
     return f"{line[:half]} ...[{len(line) - 2 * half} chars]... {line[-half:]}"
 
 
-def compact_tool_output_text(raw_text: str, cfg: CompactionConfig) -> str:
+def _tool_output_has_failure(raw_text: str) -> bool:
+    """Return True if a tool output contains a non-zero exit code, stderr, or error/failure signature."""
+    if not raw_text:
+        return False
+    ec_str, _, stderr = _extract_structured_tool_fields(raw_text)
+    if ec_str is not None and ec_str != "0":
+        return True
+    if stderr and stderr.strip():
+        return True
+    return bool(_ERROR_LINE_RE.search(raw_text))
+
+
+def compact_tool_output_text(
+    raw_text: str,
+    cfg: CompactionConfig,
+    *,
+    preserve_failure_detail: bool = False,
+) -> str:
     """Losslessly compact a verbose historical tool output while keeping head/tail/exit/paths/errors."""
-    if len(raw_text) <= cfg.max_old_tool_chars:
+    char_limit = max(cfg.max_old_tool_chars, cfg.max_failure_tool_chars) if preserve_failure_detail else cfg.max_old_tool_chars
+    if len(raw_text) <= char_limit:
         return raw_text
 
     ec_str, body, stderr = _extract_structured_tool_fields(raw_text)
@@ -278,7 +300,7 @@ def compact_tool_output_text(raw_text: str, cfg: CompactionConfig) -> str:
     lines = combined.splitlines()
     n_lines = len(lines)
 
-    # Extract unique file paths (up to 6) and key error signature lines (up to 4)
+    # Extract unique file paths (up to 6) and key error signature lines (up to 12 for preserved failures, else 4)
     paths: list[str] = []
     seen_p: set[str] = set()
     for pm in _FILE_PATH_RE.finditer(raw_text[:8000] + "\n" + raw_text[-4000:]):
@@ -289,6 +311,7 @@ def compact_tool_output_text(raw_text: str, cfg: CompactionConfig) -> str:
             if len(paths) >= 6:
                 break
 
+    max_err_lines = 12 if preserve_failure_detail else 4
     error_lines: list[str] = []
     seen_e: set[str] = set()
     for ln in lines:
@@ -297,11 +320,13 @@ def compact_tool_output_text(raw_text: str, cfg: CompactionConfig) -> str:
             if trimmed and trimmed not in seen_e:
                 seen_e.add(trimmed)
                 error_lines.append(trimmed)
-                if len(error_lines) >= 4:
+                if len(error_lines) >= max_err_lines:
                     break
 
-    head_n = min(cfg.head_lines, n_lines)
-    tail_n = min(cfg.tail_lines, max(0, n_lines - head_n))
+    head_lim = max(cfg.head_lines, 18) if preserve_failure_detail else cfg.head_lines
+    tail_lim = max(cfg.tail_lines, 18) if preserve_failure_detail else cfg.tail_lines
+    head_n = min(head_lim, n_lines)
+    tail_n = min(tail_lim, max(0, n_lines - head_n))
     head = [_trim_line(ln, cfg.max_line_chars) for ln in lines[:head_n]]
     tail = [_trim_line(ln, cfg.max_line_chars) for ln in lines[n_lines - tail_n :]] if tail_n > 0 else []
     omitted_lines = max(0, n_lines - head_n - tail_n)
@@ -309,6 +334,8 @@ def compact_tool_output_text(raw_text: str, cfg: CompactionConfig) -> str:
     meta_parts = [f"orig_chars={len(raw_text)}", f"orig_lines={n_lines}"]
     if ec_str is not None:
         meta_parts.append(f"exit_code={ec_str}")
+    if preserve_failure_detail:
+        meta_parts.append("failure_preserved=1")
     if paths:
         meta_parts.append("files=" + ",".join(paths))
 
@@ -317,16 +344,17 @@ def compact_tool_output_text(raw_text: str, cfg: CompactionConfig) -> str:
         out_parts.append("error_signatures:\n" + "\n".join(f"  ! {e}" for e in error_lines))
     if head:
         out_parts.append("--- head ---\n" + "\n".join(head))
-    if omitted_lines > 0 or len(raw_text) > cfg.max_old_tool_chars:
+    if omitted_lines > 0 or len(raw_text) > char_limit:
         out_parts.append(f"[... {omitted_lines} middle line(s) compacted from earlier turn ...]")
     if tail:
         out_parts.append("--- tail ---\n" + "\n".join(tail))
 
     compacted = "\n".join(out_parts)
-    if len(compacted) > cfg.max_compacted_chars:
+    max_comp = max(cfg.max_compacted_chars, cfg.max_failure_tool_chars) if preserve_failure_detail else cfg.max_compacted_chars
+    if len(compacted) > max_comp:
         # Ensure huge single-line dumps still stay strictly bounded
-        keep_head = cfg.max_compacted_chars // 2
-        keep_tail = cfg.max_compacted_chars - keep_head - 64
+        keep_head = max_comp // 2
+        keep_tail = max_comp - keep_head - 64
         compacted = (
             compacted[:keep_head]
             + f"\n[... truncated {len(compacted) - keep_head - keep_tail} chars ...]\n"
@@ -419,6 +447,18 @@ def _apply_compaction_up_to(
         -1,
     )
 
+    # Identify the most recent failing tool outputs strictly within messages[:watermark_idx]
+    # so they preserve richer error diagnostics while keeping the prefix 100% deterministic between epochs.
+    preserved_failure_idxs: set[int] = set()
+    if cfg.preserve_recent_failure_tools > 0 and watermark_idx > 0:
+        fail_idxs: list[int] = []
+        for idx in range(watermark_idx):
+            m = messages[idx]
+            if isinstance(m, dict) and m.get("role") == "tool":
+                if _tool_output_has_failure(_content_to_text(m.get("content"))):
+                    fail_idxs.append(idx)
+        preserved_failure_idxs = set(fail_idxs[-cfg.preserve_recent_failure_tools :])
+
     for idx, m in enumerate(messages):
         if not isinstance(m, dict):
             out.append(m)
@@ -427,9 +467,11 @@ def _apply_compaction_up_to(
         role = mc.get("role")
         if idx < watermark_idx and role not in ("system", "developer") and idx != first_user_idx:
             if role == "tool":
+                is_pres_fail = idx in preserved_failure_idxs
+                char_lim = max(cfg.max_old_tool_chars, cfg.max_failure_tool_chars) if is_pres_fail else cfg.max_old_tool_chars
                 raw_content = mc.get("content")
-                if isinstance(raw_content, str) and len(raw_content) > cfg.max_old_tool_chars:
-                    comp = compact_tool_output_text(raw_content, cfg)
+                if isinstance(raw_content, str) and len(raw_content) > char_lim:
+                    comp = compact_tool_output_text(raw_content, cfg, preserve_failure_detail=is_pres_fail)
                     if len(comp) < len(raw_content):
                         chars_saved += len(raw_content) - len(comp)
                         mc["content"] = comp
@@ -441,8 +483,8 @@ def _apply_compaction_up_to(
                     for part in raw_content:
                         if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
                             orig_t = part["text"]
-                            if len(orig_t) > cfg.max_old_tool_chars:
-                                comp_t = compact_tool_output_text(orig_t, cfg)
+                            if len(orig_t) > char_lim:
+                                comp_t = compact_tool_output_text(orig_t, cfg, preserve_failure_detail=is_pres_fail)
                                 if len(comp_t) < len(orig_t):
                                     p2 = dict(part)
                                     p2["text"] = comp_t
@@ -639,3 +681,165 @@ class CompactionTracker:
             chars_saved=saved,
             retry_loop=retry_info,
         )
+
+
+# ============================================================================
+# General Opt-In Pre-Exit Self-Verification Hygiene (OFF by default)
+# ============================================================================
+
+_EDIT_TOOL_NAME_RE = re.compile(
+    r"(?:write|edit|patch|replace|create|modify|save|apply_diff|insert|update_file|str_replace)",
+    re.IGNORECASE,
+)
+_SHELL_EDIT_CMD_RE = re.compile(
+    r"(?:\bcat\s*<<|\bsed\s+-i\b|\btee\s+|\bpatch\s+|\bperl\s+-pi\b|open\s*\([^)]*['\"][wa])",
+    re.IGNORECASE,
+)
+_VERIFY_TOOL_NAME_RE = re.compile(
+    r"(?:test|verify|check|run|exec|bash|shell|command|terminal|pytest|unittest)",
+    re.IGNORECASE,
+)
+
+
+def is_pre_exit_verify_requested(
+    payload: dict[str, Any],
+    headers: Any = None,
+    *,
+    default_enabled: bool = False,
+) -> bool:
+    """Check explicit opt-in body field or HTTP header for pre-exit agent self-verification."""
+    body_val = payload.get("verify_before_exit")
+    if isinstance(body_val, bool):
+        return body_val
+    if isinstance(body_val, str):
+        low = body_val.strip().lower()
+        if low in ("1", "true", "yes", "on"):
+            return True
+        if low in ("0", "false", "no", "off"):
+            return False
+    if headers is not None:
+        hval = headers.get("X-Qwen4-Verify-Before-Exit") or headers.get("x-qwen4-verify-before-exit")
+        if hval is not None:
+            low = str(hval).strip().lower()
+            if low in ("1", "true", "yes", "on"):
+                return True
+            if low in ("0", "false", "no", "off"):
+                return False
+    return bool(default_enabled)
+
+
+def assess_pre_exit_verification(
+    messages: list[dict[str, Any]],
+    *,
+    min_tool_turns: int = 8,
+    long_session_turns: int = 30,
+) -> dict[str, Any]:
+    """General software-engineering readiness audit before an agent terminates a coding session.
+
+    Inspects only generic tool-call / tool-output structure (zero task or repo knowledge):
+      - `unverified_edit`: agent edited/wrote files after its last test/command verification run.
+      - `unresolved_failure`: agent's most recent verification/command output reported non-zero exit or failure/mismatch.
+      - `long_session_audit`: long multi-turn editing session (>= `long_session_turns`) exiting for the first time.
+    """
+    tool_turns = 0
+    last_edit_idx = -1
+    last_verify_idx = -1
+    last_verify_tc_ids: set[str] = set()
+    last_verify_failed = False
+
+    for idx, m in enumerate(messages):
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role")
+        if role == "assistant":
+            tcs = m.get("tool_calls") or []
+            if not tcs:
+                continue
+            tool_turns += 1
+            turn_edited = False
+            turn_verified = False
+            turn_v_ids: set[str] = set()
+            for tc in tcs:
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+                tname = str(fn.get("name") or "")
+                raw_args = fn.get("arguments", "")
+                args_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args, default=str)
+                if _EDIT_TOOL_NAME_RE.search(tname) or _SHELL_EDIT_CMD_RE.search(args_str):
+                    turn_edited = True
+                if _VERIFY_TOOL_NAME_RE.search(tname) and not _EDIT_TOOL_NAME_RE.search(tname):
+                    # Shell command that ONLY edits is treated as edit; otherwise command execution counts as verification
+                    if not _SHELL_EDIT_CMD_RE.search(args_str):
+                        turn_verified = True
+                        tid = tc.get("id")
+                        if isinstance(tid, str) and tid:
+                            turn_v_ids.add(tid)
+            if turn_edited:
+                last_edit_idx = idx
+            if turn_verified:
+                last_verify_idx = idx
+                last_verify_tc_ids = turn_v_ids
+                last_verify_failed = False
+        elif role == "tool" and last_verify_idx >= 0:
+            tid = m.get("tool_call_id")
+            if (not last_verify_tc_ids and idx == last_verify_idx + 1) or (
+                isinstance(tid, str) and tid in last_verify_tc_ids
+            ):
+                if _tool_output_has_failure(_content_to_text(m.get("content"))):
+                    last_verify_failed = True
+
+    unverified_edit = (last_edit_idx >= 0) and (last_edit_idx > last_verify_idx)
+    unresolved_failure = (last_verify_idx >= 0) and last_verify_failed
+    long_session_audit = (tool_turns >= long_session_turns) and (last_edit_idx >= 0)
+
+    reasons: list[str] = []
+    if unverified_edit:
+        reasons.append("unverified_edit")
+    if unresolved_failure:
+        reasons.append("unresolved_failure")
+    if long_session_audit:
+        reasons.append("long_session_audit")
+
+    should_nudge = (tool_turns >= min_tool_turns) and bool(reasons)
+    return {
+        "should_nudge": should_nudge,
+        "reasons": reasons,
+        "tool_turns": tool_turns,
+        "last_edit_idx": last_edit_idx,
+        "last_verify_idx": last_verify_idx,
+        "unverified_edit": unverified_edit,
+        "unresolved_failure": unresolved_failure,
+        "long_session_audit": long_session_audit,
+    }
+
+
+def build_pre_exit_verification_prompt(assessment: dict[str, Any]) -> str:
+    """Build a purely general software-engineering pre-exit verification checklist."""
+    checks: list[str] = []
+    if assessment.get("unverified_edit"):
+        checks.append(
+            "You made file edit(s) after your last verification command. Re-run the relevant test/verification "
+            "suite now to confirm your latest edits pass with exit code 0."
+        )
+    if assessment.get("unresolved_failure"):
+        checks.append(
+            "Your most recent command/test output reported a non-zero exit code or failure/mismatch. "
+            "Investigate and resolve any remaining failure before concluding."
+        )
+    if assessment.get("long_session_audit"):
+        checks.append(
+            "Before concluding this extended engineering session, perform one thorough edge-case and boundary "
+            "audit: verify rare multi-condition interactions, unusual inputs, error paths, and full end-to-end "
+            "specification compliance against any reference behavior rather than only happy-path cases."
+        )
+    if not checks:
+        checks.append("Confirm all tests pass cleanly and no subtle edge-case discrepancies remain.")
+    bullets = "\n".join(f"{i}. {c}" for i, c in enumerate(checks, 1))
+    return (
+        "Pre-exit verification check:\n"
+        f"{bullets}\n\n"
+        "If anything remains unverified or could still fail an edge case, invoke the appropriate tool to test "
+        "and fix it now. Only return a final text summary if you are 100% certain every requirement and edge "
+        "case is verified."
+    )

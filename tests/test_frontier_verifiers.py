@@ -303,6 +303,155 @@ class TestGeneralPromptExampleCodingVerifier(unittest.TestCase):
         self.assertIn("n * n", out2["choices"][0]["message"]["content"])
         self.assertFalse(out2["qwen4_loop"]["revised"])
 
+    def test_self_contained_function_guard_and_expanded_docstring_and_io_extractors(self):
+        # 1. Self-contained single-function guard catches top-level imports & leading helpers outside `def fn`
+        fn_prompt = (
+            "Implement the function below:\n\n"
+            "def ceil_sum(xs):\n"
+            '    """\n'
+            "    For xs = [1.4, 4.2, 0] the output should be 29\n"
+            "    >>> ceil_sum([1, 2, 3]) == 14\n"
+            "    ceil_sum([-2.4, 1, 1]) ➞ 6\n"
+            "    ceil_sum([]) => 0\n"
+            '    """\n'
+        )
+        ds = R.extract_prompt_doctests(fn_prompt)
+        self.assertEqual(len(ds), 4, ds)
+
+        non_sc_code = "```python\nimport math\n\ndef ceil_sum(xs):\n    return sum(math.ceil(x) ** 2 for x in xs)\n```"
+        vr_non_sc = R.verify_python_candidate(fn_prompt, non_sc_code)
+        self.assertTrue(vr_non_sc.ran)
+        self.assertEqual((vr_non_sc.passed, vr_non_sc.total), (4, 4))
+        self.assertTrue(vr_non_sc.self_contained_issues, "Top-level `import math` outside single function must be flagged")
+
+        sc_code = "```python\ndef ceil_sum(xs):\n    import math\n    return sum(math.ceil(x) ** 2 for x in xs)\n```"
+        vr_sc = R.verify_python_candidate(fn_prompt, sc_code)
+        self.assertEqual((vr_sc.passed, vr_sc.total), (4, 4))
+        self.assertEqual(vr_sc.self_contained_issues, [])
+
+        # 2. Fixed IO extractor preserves leading single-integer line `N` and handles -----Sample Input----- / -----Note-----
+        cf_prompt = (
+            "-----Input-----\nThe first line contains an integer n.\n"
+            "-----Output-----\nPrint the answer.\n"
+            "-----Examples-----\n"
+            "Input\n4\n2 3 6 7\n\nOutput\nYES\n2 2 1 1\n"
+            "Input\n3\n1 2 3\n\nOutput\nNO\n"
+            "-----Note-----\nExplanation text here.\n"
+        )
+        ios = R.extract_prompt_io_examples(cf_prompt)
+        self.assertEqual(len(ios), 2, ios)
+        self.assertEqual(ios[0][0], "4\n2 3 6 7\n")
+        self.assertEqual(ios[0][1], "YES\n2 2 1 1")
+        self.assertEqual(ios[1][0], "3\n1 2 3\n")
+        self.assertEqual(ios[1][1], "NO")
+
+        at_prompt = (
+            "-----Sample Input-----\n2 1000000007\n"
+            "-----Sample Output-----\n2\n\n"
+            "Let the two kinds of elements be A and B. There are two valid choices.\n"
+        )
+        at_ios = R.extract_prompt_io_examples(at_prompt)
+        self.assertEqual(at_ios, [("2 1000000007\n", "2")])
+
+    def test_competitive_stress_oracle_sanity_gate_and_counterexample_and_tle(self):
+        # Candidate has a subtle bug when a == 0 (wrong output) while passing sample `3 4`
+        buggy_cand = "def solution(s):\n    a, b = map(int, s.split())\n    return str(a + b if a > 0 else 999) + '\\n'\n"
+        public_io = [("3 4\n", "7\n")]
+
+        # A buggy brute-force oracle that FAILS public_io MUST be ignored (0 false counterexamples!)
+        bad_oracle = (
+            "def brute(inp):\n    return '0\\n'\n"
+            "def gen_small():\n    return ['0 5\\n']\n"
+        )
+        ran_b, issues_b = R._run_sandboxed_competitive_stress(buggy_cand, bad_oracle, public_io, is_func_entry=True)
+        self.assertTrue(ran_b)
+        self.assertEqual(issues_b, [], "Buggy oracle failing public sample MUST NOT report false mismatch!")
+
+        # A valid brute-force oracle that PASSES public_io catches the subtle `a == 0` counterexample!
+        good_oracle = (
+            "def brute(inp):\n    a, b = map(int, inp.split())\n    return f'{a + b}\\n'\n"
+            "def gen_small():\n    return ['3 4\\n', '0 5\\n']\n"
+        )
+        ran_g, issues_g = R._run_sandboxed_competitive_stress(buggy_cand, good_oracle, public_io, is_func_entry=True)
+        self.assertTrue(ran_g)
+        self.assertTrue(any("counterexample" in i.lower() and "0 5" in i for i in issues_g), issues_g)
+
+        # Large-input RecursionError / crash guard catches stack blowup
+        rec_cand = "def solution(s):\n    n = int(s.strip())\n    def f(k): return 0 if k <= 0 else 1 + f(k - 1)\n    return str(f(n)) + '\\n'\n"
+        rec_stress = (
+            "def brute(inp):\n    return inp.strip() + '\\n'\n"
+            "def gen_small():\n    return ['5\\n']\n"
+            "def gen_large():\n    return '5000\\n'\n"
+        )
+        ran_r, issues_r = R._run_sandboxed_competitive_stress(rec_cand, rec_stress, [("5\n", "5\n")], is_func_entry=True)
+        self.assertTrue(ran_r)
+        self.assertTrue(any("RecursionError" in i for i in issues_r), issues_r)
+
+    def test_r5_5_attempt_repair_and_edge_case_synthesis(self):
+        router = R.SparkClusterRouter(["http://s1:8091"])
+        backend = router.backends[0]
+        # Single-function prompt where Pass 1 passes docstring example, Candidate 2 differs on a pure boundary input -> tie-breaker repairs!
+        prompt = (
+            "Implement:\n\n"
+            "def neg_lead(n):\n"
+            '    """Return negative of most-significant digit if n<0 else sum.\n'
+            "    >>> neg_lead(12) == 3\n"
+            '    """\n'
+        )
+        p1_buggy = {"choices": [{"message": {"content": "```python\ndef neg_lead(n):\n    return sum(int(c) for c in str(abs(n)))\n```"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 20, "completion_tokens": 30}}
+        c2_fixed = {"choices": [{"message": {"content": "```python\ndef neg_lead(n):\n    ds = [int(c) for c in str(abs(n))]\n    if n < 0:\n        ds[0] = -ds[0]\n    return sum(ds)\n```"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 20, "completion_tokens": 35}}
+        boundary_resp = {"choices": [{"message": {"content": "```python\nneg_lead(-12)\nneg_lead(0)\n```"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 40, "completion_tokens": 20}}
+        p2_fixed = {"choices": [{"message": {"content": "```python\ndef neg_lead(n):\n    ds = [int(c) for c in str(abs(n))]\n    if n < 0:\n        ds[0] = -ds[0]\n    return sum(ds)\n```"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 80, "completion_tokens": 40}}
+        with mock.patch.object(
+            R,
+            "_post_json",
+            side_effect=[
+                (200, json.dumps(p1_buggy).encode(), {}),
+                (200, json.dumps(c2_fixed).encode(), {}),
+                (200, json.dumps(boundary_resp).encode(), {}),
+                (200, json.dumps(p2_fixed).encode(), {}),
+            ],
+        ):
+            code, out = R.run_recurrent_loop(
+                router,
+                backend,
+                {"model": "qwen4-35b-a3b-r5", "max_tokens": 16384, "messages": [{"role": "user", "content": prompt}]},
+                2,
+            )
+        self.assertEqual(code, 200)
+        self.assertTrue(out["qwen4_loop"]["edge_case_repaired"])
+        self.assertIn("ds[0] = -ds[0]", out["choices"][0]["message"]["content"])
+
+        # 64K competitive problem failing Pass 1..3 and succeeding on Attempt 4 (true 5-attempt repair!)
+        comp_prompt = (
+            "Solve competitive programming task.\n"
+            "## Test Cases:\n```python\nassert solution('2 3\\n') == '5\\n'\n```\n"
+        )
+        bad_sol = {"choices": [{"message": {"content": "```python\ndef solution(s):\n    return '0\\n'\n```"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 40, "completion_tokens": 200}}
+        good_sol = {"choices": [{"message": {"content": "```python\ndef solution(s):\n    a, b = map(int, s.split())\n    return f'{a+b}\\n'\n```"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 40, "completion_tokens": 200}}
+        clean_stress = {"choices": [{"message": {"content": "```python\ndef brute(s):\n    a,b=map(int,s.split())\n    return f'{a+b}\\n'\ndef gen_small():\n    return ['1 2\\n']\n```"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 40, "completion_tokens": 100}}
+        with mock.patch.object(
+            R,
+            "_post_json",
+            side_effect=[
+                (200, json.dumps(bad_sol).encode(), {}),
+                (200, json.dumps(bad_sol).encode(), {}),
+                (200, json.dumps(bad_sol).encode(), {}),
+                (200, json.dumps(good_sol).encode(), {}),
+                (200, json.dumps(clean_stress).encode(), {}),
+            ],
+        ):
+            code4, out4 = R.run_recurrent_loop(
+                router,
+                backend,
+                {"model": "qwen4-35b-a3b-r5", "reasoning_effort": "xhigh", "max_tokens": 65536, "messages": [{"role": "user", "content": comp_prompt}]},
+                2,
+            )
+        self.assertEqual(code4, 200)
+        self.assertEqual(out4["qwen4_loop"]["passes_executed"], 4)
+        self.assertTrue(out4["qwen4_loop"]["code_example_repaired"])
+        self.assertIn("a+b", out4["choices"][0]["message"]["content"])
+
 
 class TestGeneralToolSchemaValidator(unittest.TestCase):
     def _sample_tools(self):
@@ -356,6 +505,61 @@ class TestGeneralToolSchemaValidator(unittest.TestCase):
         self.assertTrue(any("not in allowed enum" in e for e in errs), errs)
         self.assertTrue(any("unknown parameter 'typo_key'" in e for e in errs), errs)
         self.assertTrue(any("tags[0]" in e for e in errs), errs)
+
+        # Draft-07 extended checks: pattern, uniqueItems, exclusiveMinimum, const, tool_choice
+        ext_tools = [{
+            "type": "function",
+            "function": {
+                "name": "emit_event",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "code": {"type": "string", "pattern": r"^[A-Z]{3}-\d{2}$"},
+                        "version": {"const": 2},
+                        "weight": {"type": "number", "exclusiveMinimum": 0},
+                        "ids": {"type": "array", "items": {"type": "integer"}, "uniqueItems": True},
+                    },
+                    "required": ["code", "version"],
+                },
+            },
+        }]
+        bad_ext = [{
+            "id": "c2",
+            "type": "function",
+            "function": {
+                "name": "emit_event",
+                "arguments": json.dumps({"code": "bad", "version": 1, "weight": 0, "ids": [1, 1]}),
+            },
+        }]
+        ext_errs = R.validate_tool_calls_against_schema(bad_ext, ext_tools)
+        self.assertGreaterEqual(len(ext_errs), 4, ext_errs)
+        self.assertTrue(R.validate_tool_calls_against_schema([], ext_tools, "", tool_choice="required"))
+        self.assertTrue(R.validate_tool_calls_against_schema(bad_ext, ext_tools, "", tool_choice="none"))
+
+        # General tool-call risk detector catches unrequested optional defaults with preserve_call_count=True
+        # and NEVER fires on empty tool_calls (preserves valid irrelevance refusals untouched!)
+        opt_tools = [{
+            "type": "function",
+            "function": {
+                "name": "run_cmd",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string"},
+                        "unit": {"type": "string", "default": "N/A", "enum": ["seconds", "milliseconds"]},
+                    },
+                    "required": ["command"],
+                },
+            },
+        }]
+        self.assertEqual(R._detect_tool_call_audit_risks("Unrelated question", [], opt_tools), ([], False, False))
+        clean_call = [{"id": "c1", "type": "function", "function": {"name": "run_cmd", "arguments": '{"command":"ls -la"}'}}]
+        self.assertEqual(R._detect_tool_call_audit_risks("Run ls -la please", clean_call, opt_tools), ([], False, False))
+        noisy_call = [{"id": "c1", "type": "function", "function": {"name": "run_cmd", "arguments": '{"command":"ls -la","unit":"seconds"}'}}]
+        risks, preserve_cnt, allow_ref = R._detect_tool_call_audit_risks("Run ls -la please", noisy_call, opt_tools)
+        self.assertTrue(any("Optional parameter" in r for r in risks), risks)
+        self.assertTrue(preserve_cnt)
+        self.assertFalse(allow_ref)
 
 
 class TestBest4AndAutoHttpIntegration(unittest.TestCase):
@@ -536,7 +740,7 @@ class TestBest4AndAutoHttpIntegration(unittest.TestCase):
             self.assertEqual(args["count"], 3)
             self.assertEqual(out_at["qwen4_auto"]["repair_kind"], "tool_schema")
 
-            # 5) Multi-tool requests under -auto upgrade effort to xhigh (while single-tool stays low)
+            # 5) Multi-tool requests under -auto use deterministic low effort + temp=0.0
             mod_m, _, tag_m = R.apply_auto_routing({
                 "model": "qwen4-35b-a3b-auto",
                 "messages": [{"role": "user", "content": "Check weather and time"}],
@@ -545,8 +749,9 @@ class TestBest4AndAutoHttpIntegration(unittest.TestCase):
                     {"type": "function", "function": {"name": "get_time"}},
                 ],
             }, router)
-            self.assertEqual(tag_m, "auto_tools_xhigh")
-            self.assertEqual(mod_m["reasoning_effort"], "xhigh")
+            self.assertEqual(tag_m, "auto_tools_low")
+            self.assertEqual(mod_m["reasoning_effort"], "low")
+            self.assertEqual(mod_m["temperature"], 0.0)
         finally:
             r_srv.shutdown()
             r_srv.server_close()
