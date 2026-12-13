@@ -1,0 +1,552 @@
+diff -ruN orig/src/program/serve/commands.cpp mod/src/program/serve/commands.cpp
+--- a/src/program/serve/commands.cpp	2026-12-12 13:47:37.055022535 -0600
++++ b/src/program/serve/commands.cpp	2026-12-12 13:48:50.192049265 -0600
+@@ -283,6 +283,11 @@
+         prompt_command(line);
+         return Flow::next;
+     }
++    if (line.rfind("STATE_EXPORT ", 0) == 0 || line.rfind("STATE_IMPORT ", 0) == 0) {
++        const BusyScope busy_scope("state_transfer");
++        state_transfer_command(line);
++        return Flow::next;
++    }
+     if (line.rfind("ERR_GENT ", 0) == 0) {
+         std::printf("ERR %s\n", line.c_str() + 9);
+         std::fflush(stdout);
+diff -ruN orig/src/program/serve/session_engine.cpp mod/src/program/serve/session_engine.cpp
+--- a/src/program/serve/session_engine.cpp	2026-12-12 13:47:37.055065671 -0600
++++ b/src/program/serve/session_engine.cpp	2026-12-12 13:48:50.192243921 -0600
+@@ -27,6 +27,11 @@
+ #include <cerrno>
+ #include <iterator>
+ #include <limits>
++#include <cinttypes>
++#include <cstdio>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
+ #include <sstream>
+ #include <thread>
+ 
+@@ -233,6 +238,7 @@
+     void between_requests(const std::string&) override {}
+     Flow run_request() override;
+     void enc_command(const std::string& cmd) override;
++    void state_transfer_command(const std::string& cmd) override;
+     // The conversations the engine holds go to the disk tier when no stored copy reaches them: the RAM tier's at exit,
+     // the solo session's and every idle slot's.
+     int64_t disk_min_tokens() const override { return sessions_[0]->disk_min_tokens(); }
+@@ -1850,6 +1856,497 @@
+     std::fflush(stdout);
+ }
+ 
++
++namespace rdma_wire {
++
++constexpr char kMagic[8] = {'Q', 'K', 'V', 'R', 'D', 'M', 'A', '1'};
++constexpr uint32_t kVersion = 1;
++constexpr uint32_t kFlagHasPleHist = 1u << 0;
++constexpr uint32_t kFlagHasDraftKv = 1u << 1;
++constexpr uint32_t kFlagCvecOn = 1u << 2;
++constexpr uint64_t kP1 = 11400714785074694791ULL;
++constexpr uint64_t kP2 = 14029467366897019727ULL;
++constexpr uint64_t kP3 = 1609587929392839161ULL;
++constexpr uint64_t kP4 = 9650029242287828579ULL;
++constexpr uint64_t kP5 = 2870177450012600261ULL;
++
++inline uint64_t rotl64(uint64_t x, unsigned r) { return (x << r) | (x >> (64u - r)); }
++
++// Chunk-size-independent canonical streaming XXH64 (bit-identical to rdma/kv_wire_protocol.hpp).
++class Xxh64Stream {
++public:
++    explicit Xxh64Stream(uint64_t seed = 0) { reset(seed); }
++    void reset(uint64_t seed = 0) {
++        seed_ = seed;
++        total_len_ = 0;
++        mem_size_ = 0;
++        v1_ = seed + kP1 + kP2;
++        v2_ = seed + kP2;
++        v3_ = seed;
++        v4_ = seed - kP1;
++    }
++    void update(const void* data, size_t len) {
++        if (len == 0) return;
++        const auto* p = static_cast<const uint8_t*>(data);
++        const uint8_t* const end = p + len;
++        total_len_ += static_cast<uint64_t>(len);
++        if (mem_size_ + len < 32) {
++            std::memcpy(mem_ + mem_size_, p, len);
++            mem_size_ += len;
++            return;
++        }
++        if (mem_size_ > 0) {
++            const size_t fill = 32 - mem_size_;
++            std::memcpy(mem_ + mem_size_, p, fill);
++            stripe(mem_);
++            p += fill;
++            mem_size_ = 0;
++        }
++        while (p + 32 <= end) {
++            stripe(p);
++            p += 32;
++        }
++        if (p < end) {
++            mem_size_ = static_cast<size_t>(end - p);
++            std::memcpy(mem_, p, mem_size_);
++        }
++    }
++    uint64_t digest() const {
++        uint64_t h = 0;
++        if (total_len_ >= 32) {
++            h = rotl64(v1_, 1) + rotl64(v2_, 7) + rotl64(v3_, 12) + rotl64(v4_, 18);
++            h = merge(h, v1_);
++            h = merge(h, v2_);
++            h = merge(h, v3_);
++            h = merge(h, v4_);
++        } else {
++            h = seed_ + kP5;
++        }
++        h += total_len_;
++        const uint8_t* p = mem_;
++        const uint8_t* const end = mem_ + mem_size_;
++        while (p + 8 <= end) {
++            h ^= round(0, load64(p));
++            h = rotl64(h, 27) * kP1 + kP4;
++            p += 8;
++        }
++        if (p + 4 <= end) {
++            uint32_t w = 0;
++            std::memcpy(&w, p, 4);
++            h ^= static_cast<uint64_t>(w) * kP1;
++            h = rotl64(h, 23) * kP2 + kP3;
++            p += 4;
++        }
++        while (p < end) {
++            h ^= static_cast<uint64_t>(*p) * kP5;
++            h = rotl64(h, 11) * kP1;
++            ++p;
++        }
++        h ^= h >> 33;
++        h *= kP2;
++        h ^= h >> 29;
++        h *= kP3;
++        h ^= h >> 32;
++        return h;
++    }
++
++private:
++    static uint64_t load64(const uint8_t* p) {
++        uint64_t v = 0;
++        std::memcpy(&v, p, 8);
++        return v;
++    }
++    static uint64_t round(uint64_t acc, uint64_t in) { return rotl64(acc + in * kP2, 31) * kP1; }
++    static uint64_t merge(uint64_t acc, uint64_t val) { return (acc ^ round(0, val)) * kP1 + kP4; }
++    void stripe(const uint8_t* p) {
++        v1_ = round(v1_, load64(p + 0));
++        v2_ = round(v2_, load64(p + 8));
++        v3_ = round(v3_, load64(p + 16));
++        v4_ = round(v4_, load64(p + 24));
++    }
++    uint64_t seed_ = 0, total_len_ = 0, v1_ = 0, v2_ = 0, v3_ = 0, v4_ = 0;
++    uint8_t mem_[32] = {};
++    size_t mem_size_ = 0;
++};
++
++inline uint64_t xxh64(const void* data, size_t n, uint64_t seed = 0) {
++    Xxh64Stream st(seed);
++    st.update(data, n);
++    return st.digest();
++}
++
++// Exact 256-byte QKVRDMA1 header shared with rdma/kv_wire_protocol.hpp & kv_rdma_daemon.cpp.
++#pragma pack(push, 1)
++struct KvStateHeader {
++    char magic[8];
++    uint32_t version;
++    uint32_t flags;
++    uint64_t session_id;
++    uint64_t n_pos;
++    uint32_t kv_dtype;
++    int32_t slot_id;
++    int32_t last_token;
++    uint32_t n_qsa_layers;
++    uint32_t n_gdn_layers;
++    uint32_t page_size;
++    uint64_t model_sha;
++    uint64_t geometry_hash;
++    uint64_t prefix_hash;
++    uint64_t cells;
++    uint64_t pooled_rows;
++    uint64_t running_state_bytes;
++    uint64_t token_ids_bytes;
++    uint64_t k_bytes_per_layer;
++    uint64_t v_bytes_per_layer;
++    uint64_t k_scale_bytes_per_layer;
++    uint64_t v_scale_bytes_per_layer;
++    uint64_t pooled_bytes_per_layer;
++    uint64_t draft_kv_bytes;
++    uint64_t total_payload_bytes;
++    uint64_t payload_xxh64;
++    uint64_t reserved[9];
++    uint64_t header_xxh64;
++};
++#pragma pack(pop)
++static_assert(sizeof(KvStateHeader) == 256, "QKVRDMA1 KvStateHeader must be 256 bytes");
++
++inline uint64_t header_hash(const KvStateHeader& h) {
++    return xxh64(&h, offsetof(KvStateHeader, header_xxh64), 0x514b5648445231ULL);
++}
++
++inline uint64_t qwen4_a3b_geometry_hash() {
++    const int64_t key[18] = {2048, 40, 4, 128, 16, 32, 4, 8192, 4096, 16, 2, 256, 4, 128, 4, 256, 256, 512};
++    return xxh64(key, sizeof(key), 0x424153414c5434ULL);
++}
++
++}  // namespace rdma_wire
++
++void SessionRuntime::state_transfer_command(const std::string& cmd) {
++    std::istringstream in(cmd);
++    std::string verb;
++    int slot = -1;
++    std::string path;
++    in >> verb >> slot >> path;
++    if (path.empty() || slot < 0 || slot >= (int) sessions_.size()) {
++        std::printf("ERR %s: expected %s <slot> <path> [session_id_hex]\n", verb.c_str(), verb.c_str());
++        std::fflush(stdout);
++        return;
++    }
++    const bool use_bslot = !bs.empty();
++    if (use_bslot && (slot >= (int) bs.size() || bs[(size_t) slot].active)) {
++        std::printf("ERR %s: slot %d is active or out of range\n", verb.c_str(), slot);
++        std::fflush(stdout);
++        return;
++    }
++    ckd_finish();
++
++    std::string id_text = "basalt conversation state " + model_.desc().arch +
++                          " vision_in_engine " + (o.vision_in_engine ? "1" : "0");
++    if (const std::string rope = basalt::model::rope_flag_words(o.rope); !rope.empty()) id_text += " " + rope;
++    const uint64_t model_sha = basalt::core::conversation_store_hash_file(
++        o.model, basalt::core::conversation_store_hash(id_text.data(), id_text.size(), 1));
++
++    basalt::model::ModelSession& s = *sessions_[(size_t) slot];
++    const auto t0 = Clock::now();
++
++    if (verb == "STATE_EXPORT") {
++        std::string sid_hex;
++        in >> sid_hex;
++        uint64_t session_id = 0;
++        if (!sid_hex.empty()) session_id = std::strtoull(sid_hex.c_str(), nullptr, 16);
++        if (session_id == 0) {
++            session_id = static_cast<uint64_t>(
++                std::chrono::high_resolution_clock::now().time_since_epoch().count());
++        }
++
++        const std::vector<int32_t>* ids_ptr = nullptr;
++        bool cvec_on = false;
++        if (use_bslot && bs[(size_t) slot].cached && !bs[(size_t) slot].ids.empty()) {
++            ids_ptr = &bs[(size_t) slot].ids;
++            cvec_on = bs[(size_t) slot].cvec;
++        } else if (slot == 0 && live_ok && !live.empty()) {
++            ids_ptr = &live;
++            cvec_on = cvec_cached;
++        }
++        if (ids_ptr == nullptr || ids_ptr->empty()) {
++            std::printf("ERR STATE_EXPORT: slot %d has no cached conversation state\n", slot);
++            std::fflush(stdout);
++            return;
++        }
++        const int64_t pos = static_cast<int64_t>(ids_ptr->size());
++
++        // 1) Snapshot running state (GDN + PLE + QSA indexer tail/dead/pos) & QSA KV cells
++        basalt::core::RunningState rs;
++        basalt::model::Result r = s.running_state(pos, true, rs);
++        basalt::core::CheckpointBytes running;
++        if (r.ok()) {
++            running.resize(rs.bytes());
++            std::memcpy(running.data(), rs.head.data(), rs.head.size());
++            std::string ce;
++            if (!basalt::core::running_copy_out(rs, running.data(), ce)) r = {basalt::model::Status::Error, ce};
++        }
++        std::vector<basalt::core::ConversationKv> kv;
++        if (r.ok()) r = s.save_cells(kv, pos);
++        if (!r.ok() || kv.empty()) {
++            std::printf("ERR STATE_EXPORT: %s\n", r.ok() ? "empty KV layers" : r.message.c_str());
++            std::fflush(stdout);
++            return;
++        }
++
++        const bool has_draft = kv.size() > 1 && kv.back().pooled.empty() && !kv.front().pooled.empty();
++        const size_t n_qsa = has_draft ? kv.size() - 1 : kv.size();
++        const basalt::core::ConversationKv& k0 = kv.front();
++
++        // 2) Compute exact payload byte size & canonical streaming XXH64
++        rdma_wire::Xxh64Stream hasher(0x517cc1b727220a95ULL);
++        uint64_t total_payload = 0;
++        hasher.update(running.data(), running.size());
++        total_payload += running.size();
++        const uint64_t ids_bytes = static_cast<uint64_t>(ids_ptr->size()) * sizeof(int32_t);
++        hasher.update(ids_ptr->data(), ids_bytes);
++        total_payload += ids_bytes;
++
++        auto hash_buf = [&](const basalt::core::ConversationBuffer& b) {
++            total_payload += b.size();
++            b.visit(0, b.size(), [&](const uint8_t* p, size_t n, size_t) {
++                hasher.update(p, n);
++                return true;
++            });
++        };
++        for (size_t j = 0; j < kv.size(); ++j) {
++            hash_buf(kv[j].k);
++            hash_buf(kv[j].v);
++            hash_buf(kv[j].k_scale);
++            hash_buf(kv[j].v_scale);
++            hash_buf(kv[j].pooled);
++        }
++
++        rdma_wire::KvStateHeader hdr{};
++        std::memcpy(hdr.magic, rdma_wire::kMagic, 8);
++        hdr.version = rdma_wire::kVersion;
++        hdr.flags = rdma_wire::kFlagHasPleHist |
++                    (has_draft ? rdma_wire::kFlagHasDraftKv : 0u) |
++                    (cvec_on ? rdma_wire::kFlagCvecOn : 0u);
++        hdr.session_id = session_id;
++        hdr.n_pos = static_cast<uint64_t>(pos);
++        hdr.kv_dtype = static_cast<uint32_t>(k0.format);
++        hdr.slot_id = slot;
++        hdr.last_token = ids_ptr->back();
++        hdr.n_qsa_layers = static_cast<uint32_t>(n_qsa);
++        hdr.n_gdn_layers = static_cast<uint32_t>(n_qsa * 3);
++        hdr.page_size = static_cast<uint32_t>(k0.page_size);
++        hdr.model_sha = model_sha;
++        hdr.geometry_hash = (n_qsa == 10 && running.size() == 66183220ULL &&
++                             k0.heads == 2 && k0.head_dim == 256 && k0.idx_dim == 128)
++                                ? rdma_wire::qwen4_a3b_geometry_hash()
++                                : rdma_wire::xxh64(model_.desc().arch.data(), model_.desc().arch.size(), n_qsa);
++        hdr.prefix_hash = rdma_wire::xxh64(ids_ptr->data(), ids_bytes, 0x50524546495831ULL);
++        hdr.cells = static_cast<uint64_t>(k0.cells);
++        hdr.pooled_rows = static_cast<uint64_t>(k0.pooled_rows);
++        hdr.running_state_bytes = running.size();
++        hdr.token_ids_bytes = ids_bytes;
++        hdr.k_bytes_per_layer = k0.k.size();
++        hdr.v_bytes_per_layer = k0.v.size();
++        hdr.k_scale_bytes_per_layer = k0.k_scale.size();
++        hdr.v_scale_bytes_per_layer = k0.v_scale.size();
++        hdr.pooled_bytes_per_layer = k0.pooled.size();
++        hdr.draft_kv_bytes = has_draft
++                                 ? (kv.back().k.size() + kv.back().v.size() +
++                                    kv.back().k_scale.size() + kv.back().v_scale.size())
++                                 : 0ULL;
++        hdr.total_payload_bytes = total_payload;
++        hdr.payload_xxh64 = hasher.digest();
++        hdr.header_xxh64 = rdma_wire::header_hash(hdr);
++
++        // 3) Atomic write (<path>.tmp -> rename to <path>)
++        const std::string tmp_path = path + ".tmp";
++        std::ofstream fo(tmp_path, std::ios::binary | std::ios::trunc);
++        bool ok = static_cast<bool>(fo);
++        if (ok) fo.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
++        if (ok && !running.empty())
++            fo.write(reinterpret_cast<const char*>(running.data()), static_cast<std::streamsize>(running.size()));
++        if (ok && ids_bytes > 0)
++            fo.write(reinterpret_cast<const char*>(ids_ptr->data()), static_cast<std::streamsize>(ids_bytes));
++        auto write_buf = [&](const basalt::core::ConversationBuffer& b) -> bool {
++            return b.visit(0, b.size(), [&](const uint8_t* p, size_t n, size_t) {
++                fo.write(reinterpret_cast<const char*>(p), static_cast<std::streamsize>(n));
++                return static_cast<bool>(fo);
++            });
++        };
++        for (size_t j = 0; ok && j < kv.size(); ++j) {
++            ok = write_buf(kv[j].k) && write_buf(kv[j].v) && write_buf(kv[j].k_scale) &&
++                 write_buf(kv[j].v_scale) && write_buf(kv[j].pooled);
++        }
++        fo.close();
++        if (!ok) {
++            std::error_code ec;
++            std::filesystem::remove(tmp_path, ec);
++            std::printf("ERR STATE_EXPORT: write failed to %s\n", path.c_str());
++            std::fflush(stdout);
++            return;
++        }
++        std::error_code ec;
++        std::filesystem::rename(tmp_path, path, ec);
++        if (ec) {
++            std::filesystem::remove(tmp_path, ec);
++            std::printf("ERR STATE_EXPORT: atomic rename failed for %s\n", path.c_str());
++            std::fflush(stdout);
++            return;
++        }
++        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
++        std::printf("STATE_EXPORT_OK slot=%d pos=%" PRId64 " dtype=%u bytes=%" PRIu64
++                    " crc64=%016" PRIx64 " sid=%016" PRIx64 " ms=%.2f path=%s\n",
++                    slot, pos, hdr.kv_dtype, total_payload, hdr.payload_xxh64,
++                    hdr.session_id, ms, path.c_str());
++        std::fflush(stdout);
++        return;
++    }
++
++    if (verb == "STATE_IMPORT") {
++        std::ifstream fi(path, std::ios::binary);
++        if (!fi) {
++            std::printf("ERR STATE_IMPORT: cannot open %s\n", path.c_str());
++            std::fflush(stdout);
++            return;
++        }
++        rdma_wire::KvStateHeader hdr{};
++        fi.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
++        if (!fi || fi.gcount() != static_cast<std::streamsize>(sizeof(hdr)) ||
++            std::memcmp(hdr.magic, rdma_wire::kMagic, 8) != 0 || hdr.version != rdma_wire::kVersion ||
++            rdma_wire::header_hash(hdr) != hdr.header_xxh64) {
++            std::printf("ERR STATE_IMPORT: invalid QKVRDMA1 header in %s\n", path.c_str());
++            std::fflush(stdout);
++            return;
++        }
++        if (hdr.model_sha != 0 && hdr.model_sha != model_sha) {
++            std::printf("ERR STATE_IMPORT: model_sha mismatch (got %016" PRIx64 ", want %016" PRIx64 ")\n",
++                        hdr.model_sha, model_sha);
++            std::fflush(stdout);
++            return;
++        }
++        const int64_t pos = static_cast<int64_t>(hdr.n_pos);
++        if (pos <= 0 || pos > o.max_context || hdr.token_ids_bytes != hdr.n_pos * sizeof(int32_t)) {
++            std::printf("ERR STATE_IMPORT: invalid n_pos=%" PRIu64 " (max_context=%" PRId64 ")\n",
++                        hdr.n_pos, o.max_context);
++            std::fflush(stdout);
++            return;
++        }
++
++        // 1) Read & stream-verify payload into host buffers BEFORE modifying live GPU slot state
++        rdma_wire::Xxh64Stream hasher(0x517cc1b727220a95ULL);
++        basalt::core::CheckpointBytes running;
++        running.resize(hdr.running_state_bytes);
++        fi.read(reinterpret_cast<char*>(running.data()), static_cast<std::streamsize>(running.size()));
++        if (static_cast<uint64_t>(fi.gcount()) != hdr.running_state_bytes) {
++            std::printf("ERR STATE_IMPORT: truncated running_state\n");
++            std::fflush(stdout);
++            return;
++        }
++        hasher.update(running.data(), running.size());
++
++        std::vector<int32_t> ids(hdr.n_pos);
++        fi.read(reinterpret_cast<char*>(ids.data()), static_cast<std::streamsize>(hdr.token_ids_bytes));
++        if (static_cast<uint64_t>(fi.gcount()) != hdr.token_ids_bytes) {
++            std::printf("ERR STATE_IMPORT: truncated token_ids\n");
++            std::fflush(stdout);
++            return;
++        }
++        hasher.update(ids.data(), hdr.token_ids_bytes);
++
++        const bool has_draft = (hdr.flags & rdma_wire::kFlagHasDraftKv) != 0;
++        const size_t total_kv_layers = static_cast<size_t>(hdr.n_qsa_layers) + (has_draft ? 1u : 0u);
++        std::vector<basalt::core::ConversationKv> kv(total_kv_layers);
++
++        auto read_buf = [&](basalt::core::ConversationBuffer& b, uint64_t sz) -> bool {
++            b.resize_for_overwrite(sz);
++            return b.visit(0, sz, [&](uint8_t* p, size_t n, size_t) {
++                fi.read(reinterpret_cast<char*>(p), static_cast<std::streamsize>(n));
++                if (static_cast<size_t>(fi.gcount()) != n) return false;
++                hasher.update(p, n);
++                return true;
++            });
++        };
++
++        for (size_t j = 0; j < total_kv_layers; ++j) {
++            const bool is_draft = has_draft && (j == total_kv_layers - 1);
++            kv[j].format = static_cast<int>(hdr.kv_dtype);
++            kv[j].cells = static_cast<int64_t>(hdr.cells);
++            kv[j].heads = 2;
++            kv[j].head_dim = 256;
++            kv[j].page_size = static_cast<int64_t>(hdr.page_size);
++            kv[j].pooled_rows = is_draft ? 0 : static_cast<int64_t>(hdr.pooled_rows);
++            kv[j].idx_dim = 128;
++            if (!read_buf(kv[j].k, hdr.k_bytes_per_layer) ||
++                !read_buf(kv[j].v, hdr.v_bytes_per_layer) ||
++                !read_buf(kv[j].k_scale, hdr.k_scale_bytes_per_layer) ||
++                !read_buf(kv[j].v_scale, hdr.v_scale_bytes_per_layer) ||
++                !read_buf(kv[j].pooled, is_draft ? 0ULL : hdr.pooled_bytes_per_layer)) {
++                std::printf("ERR STATE_IMPORT: truncated KV payload at layer %zu\n", j);
++                std::fflush(stdout);
++                return;
++            }
++        }
++        const uint64_t actual_crc = hasher.digest();
++        if (actual_crc != hdr.payload_xxh64) {
++            std::printf("ERR STATE_IMPORT: payload checksum mismatch (got %016" PRIx64 ", want %016" PRIx64 ")\n",
++                        actual_crc, hdr.payload_xxh64);
++            std::fflush(stdout);
++            return;
++        }
++
++        // 2) Back elastic KV for slot and restore QSA KV + GDN/PLE/indexer running state
++        const int64_t want = std::min<int64_t>(pos + s.max_window(), o.max_context);
++        basalt::model::Result r = pool_back(slot, want, slot != 0);
++        if (r.ok()) r = s.restore_cells(kv, pos);
++        basalt::core::RunningState rs;
++        if (r.ok()) r = s.running_state(pos, false, rs);
++        if (r.ok() && rs.bytes() != running.size()) {
++            r = {basalt::model::Status::Error, "running_state byte size mismatch"};
++        }
++        if (std::string ce; r.ok() && !basalt::core::running_copy_in(rs, running.data(), ce)) {
++            r = {basalt::model::Status::Error, ce};
++        }
++        if (r.ok()) r = s.running_restored(pos, running.data());
++        if (r.ok()) r = s.set_history(ids.data(), pos);
++        if (!r.ok()) {
++            std::printf("ERR STATE_IMPORT: %s\n", r.message.c_str());
++            std::fflush(stdout);
++            return;
++        }
++
++        // 3) Mark slot warm/cached so the next BGEN/SGEN/GEN resumes at token `pos` with 0 prefill!
++        const bool cvec_on = (hdr.flags & rdma_wire::kFlagCvecOn) != 0;
++        if (use_bslot) {
++            BSlot& sl = bs[(size_t) slot];
++            sl.ids = ids;
++            sl.p = pos;
++            sl.cached = true;
++            sl.partial = false;
++            sl.imgs.clear();
++            sl.checks.clear();
++            sl.cvec = cvec_on;
++            sl.idle_busy = busy_s;
++        }
++        if (slot == 0 && (!use_bslot || slot0_solo())) {
++            live = std::move(ids);
++            live_imgs.clear();
++            checks.clear();
++            live_ok = true;
++            cvec_cached = cvec_on;
++        }
++
++        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
++        std::printf("STATE_IMPORT_OK slot=%d pos=%" PRId64 " dtype=%u bytes=%" PRIu64
++                    " crc64=%016" PRIx64 " sid=%016" PRIx64 " ms=%.2f\n",
++                    slot, pos, hdr.kv_dtype, hdr.total_payload_bytes, actual_crc, hdr.session_id, ms);
++        std::fflush(stdout);
++        return;
++    }
++
++    std::printf("ERR unknown state transfer verb %s\n", verb.c_str());
++    std::fflush(stdout);
++}
++
+ }  // namespace
+ 
+ int run_session(CommonOptions& o, basalt::core::ModelFile& file, const basalt::model::ModelAdapter& adapter,
+diff -ruN orig/src/program/serve/state.hpp mod/src/program/serve/state.hpp
+--- a/src/program/serve/state.hpp	2026-12-12 13:47:37.054948967 -0600
++++ b/src/program/serve/state.hpp	2026-12-12 13:48:50.191922561 -0600
+@@ -155,6 +155,12 @@
+     virtual bool slots_share_cells() const { return true; }   // one slot's positional state can be copied to another
+     virtual bool slot0_solo() const = 0;   // slot 0 of the batch windows is the solo session
+     virtual void enc_command(const std::string& cmd) = 0;
++    /// 1P3D disaggregated RDMA state export/import (QKVRDMA1 container over SHM/file).
++    virtual void state_transfer_command(const std::string& cmd) {
++        (void) cmd;
++        std::printf("ERR state transfer not supported by this runtime\n");
++        std::fflush(stdout);
++    }
+     virtual size_t spill_to_disk(bool at_exit, size_t limit) = 0;
+     virtual bool park_idle_engine(std::string& e) = 0;
+     virtual void kv_ceiling_note() {}   // a model with an elastic KV sends its ceiling again when it moves

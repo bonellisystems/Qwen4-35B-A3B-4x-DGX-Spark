@@ -22,11 +22,13 @@ if [ -z "${MODEL_PACK:-}" ]; then
   else
     MODEL_PACK="${NVFP4_MODEL_PACK:-$HOME/qwen4/models/spark-nvfp4-q8ple/Qwen4-35B-A3B-NVFP4-Q8PLE-Spark.basalt}"
     MAX_CONTEXT="${MAX_CONTEXT:-1048576}"
-    MAX_RUNNING="${MAX_RUNNING:-64}"
+    MAX_RUNNING="${MAX_RUNNING:-112}"
   fi
 fi
 MAX_CONTEXT="${MAX_CONTEXT:-1048576}"
-MAX_RUNNING="${MAX_RUNNING:-64}"
+MAX_RUNNING="${MAX_RUNNING:-112}"
+MAX_PER_BACKEND="${MAX_PER_BACKEND:-96}"
+SPLIT_PE_PIN="${SPLIT_PE_PIN:-1}"
 ANSWER_ROOM="${ANSWER_ROOM:-4096}"
 REASONING_BUDGET_TOKENS="${REASONING_BUDGET_TOKENS:-65536}"
 BACKEND_MODEL="${QWEN4_BACKEND_MODEL:-$(basename "$MODEL_PACK" .basalt)}"
@@ -69,12 +71,18 @@ for idx in "${!SPARK_HOSTS[@]}"; do
   echo "Launched worker $host -> $url"
 done
 
-for u in "${BACKENDS[@]}"; do
+for idx in "${!BACKENDS[@]}"; do
+  u="${BACKENDS[$idx]}"
+  host="${SPARK_HOSTS[$idx]}"
   for i in $(seq 1 90); do
     curl -sf "${u}/health" | grep -q '"loaded": true' && break
     sleep 1
   done
   curl -sf "${u}/health" >/dev/null
+  if [ "$SPLIT_PE_PIN" = "1" ]; then
+    pin_cmd="if command -v taskset >/dev/null 2>&1 && [ \$(nproc) -eq 20 ]; then PY_PID=\$(pgrep -f 'serve\\.server.*${WORKER_PORT}' | head -n1 || true); ENG_PID=\${PY_PID:+\$(pgrep -P \"\$PY_PID\" | head -n1 || true)}; [ -n \"\${ENG_PID:-}\" ] && taskset -apc 5-9,15-19 \"\$ENG_PID\" >/dev/null 2>&1 || true; [ -n \"\${PY_PID:-}\" ] && taskset -apc 0-4,10-14 \"\$PY_PID\" >/dev/null 2>&1 || true; fi"
+    if [ "$idx" -eq 0 ]; then bash -c "$pin_cmd"; else ssh -n "$host" "$pin_cmd" || true; fi
+  fi
   echo "  READY: $u"
 done
 
@@ -92,9 +100,14 @@ if [ "$ROUTER_ENGINE" = "cpp" ]; then
     --host "$ROUTER_HOST" --port "$ROUTER_PORT" \
     --backends "$JOINED" \
     --fallback-py-url "http://127.0.0.1:${ROUTER_SIDECAR_PORT}" \
-    --max-per-backend "$MAX_RUNNING" --pool-size 256 --workers 6 \
+    --max-per-backend "$MAX_PER_BACKEND" --pool-size 512 --workers 8 \
     --dream-state-dir "$HOME/qwen4/state" \
     > "$HOME/qwen4/logs/router.log" 2>&1 < /dev/null
+  sleep 0.5
+  if [ "$SPLIT_PE_PIN" = "1" ] && command -v taskset >/dev/null 2>&1 && [ "$(nproc)" -eq 20 ]; then
+    RTR_PID="$(pgrep -f "qwen4_router_cpp.*--port ${ROUTER_PORT}" | head -n1 || true)"
+    [ -n "${RTR_PID:-}" ] && taskset -apc 0-4,10-14 "$RTR_PID" >/dev/null 2>&1 || true
+  fi
 else
   QWEN4_BACKEND_MODEL="$BACKEND_MODEL" setsid -f "$PYTHON_BIN" "$REPO_DIR/router/qwen4_router.py" \
     --host "$ROUTER_HOST" --port "$ROUTER_PORT" \

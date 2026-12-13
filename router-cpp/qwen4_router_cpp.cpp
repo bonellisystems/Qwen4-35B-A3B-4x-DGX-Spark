@@ -1208,8 +1208,12 @@ public:
             << ",\"owned_by\":\"bonellisystems\",\"loop_depth\":2,\"thinking\":\"pass1+pass2\"},";
         oss << "{\"id\":" << json_string(base + "-auto") << ",\"object\":\"model\",\"created\":" << now
             << ",\"owned_by\":\"bonellisystems\",\"mode\":\"task_adaptive\"},";
+        oss << "{\"id\":" << json_string(base + "-r5") << ",\"object\":\"model\",\"created\":" << now
+            << ",\"owned_by\":\"bonellisystems\",\"loop_depth\":2,\"mode\":\"execution_verified\"},";
         oss << "{\"id\":" << json_string(base + "-best3") << ",\"object\":\"model\",\"created\":" << now
             << ",\"owned_by\":\"bonellisystems\",\"best_of_n\":3},";
+        oss << "{\"id\":" << json_string(base + "-best4") << ",\"object\":\"model\",\"created\":" << now
+            << ",\"owned_by\":\"bonellisystems\",\"best_of_n\":4},";
         oss << "{\"id\":" << json_string(cfg_.backend_model) << ",\"object\":\"model\",\"created\":" << now
             << ",\"owned_by\":\"bonellisystems\",\"loop_depth\":1}";
         if (!loop_t2_.empty()) {
@@ -1867,7 +1871,8 @@ private:
                 if (it != s->cli_headers.end()) {
                     try { eff_loop = std::clamp(std::stoi(it->second), 1, 3); } catch (...) {}
                 } else if (ends_with(norm_model, "-loop") || norm_model == base_alias + "-loop" ||
-                           ends_with(norm_model, "-max") || norm_model == base_alias + "-max") {
+                           ends_with(norm_model, "-max") || norm_model == base_alias + "-max" ||
+                           ends_with(norm_model, "-r5") || norm_model == base_alias + "-r5") {
                     eff_loop = 2;
                 }
             }
@@ -1878,6 +1883,8 @@ private:
                 auto it = s->cli_headers.find("x-qwen4-best-of-n");
                 if (it != s->cli_headers.end()) {
                     try { eff_bon = std::clamp(std::stoi(it->second), 1, 4); } catch (...) {}
+                } else if (ends_with(norm_model, "-best4") || norm_model == base_alias + "-best4") {
+                    eff_bon = 4;
                 } else if (ends_with(norm_model, "-best3") || norm_model == base_alias + "-best3") {
                     eff_bon = 3;
                 }
