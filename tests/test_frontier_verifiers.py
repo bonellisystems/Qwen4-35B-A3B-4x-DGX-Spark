@@ -758,11 +758,155 @@ class TestBest4AndAutoHttpIntegration(unittest.TestCase):
             b_srv.shutdown()
             b_srv.server_close()
 
+    def test_w24_stdin_entry_helpers_traceback_float_and_stress_multi_output(self):
+        io_prompt = (
+            "Read input and compute result.\n\n"
+            "Sample Input 1:\n"
+            "3 7\n"
+            "Sample Output 1:\n"
+            "10.000000000\n"
+        )
+        # 1) Module-level helper + optional default arg `def solution(data=None):` + float tolerance
+        code_helpers = (
+            "```python\n"
+            "def _helper(x, y):\n    return x + y\n\n"
+            "def solution(data=None):\n"
+            "    a, b = map(int, data.split())\n"
+            "    return f'{float(_helper(a, b))}\\n'\n"
+            "```"
+        )
+        vr_h = R.verify_python_candidate(io_prompt, code_helpers)
+        self.assertTrue(vr_h.ran)
+        self.assertEqual((vr_h.passed, vr_h.total), (1, 1), vr_h.issues)
+
+        # 2) Runtime exception inside `solution()` MUST report real exception type & line number (NEVER silent `got ''`)
+        code_crash = (
+            "```python\n"
+            "def _helper(xs):\n    return xs[99]\n\n"
+            "def solution(data):\n"
+            "    return str(_helper(data.split()))\n"
+            "```"
+        )
+        vr_c = R.verify_python_candidate(io_prompt, code_crash)
+        self.assertTrue(vr_c.ran)
+        self.assertEqual((vr_c.passed, vr_c.total), (0, 1))
+        self.assertTrue(any("IndexError" in i and "line" in i for i in vr_c.issues), vr_c.issues)
+
+        # 3) Competitive stress with `check_valid` + multi-solution `brute_fn`
+        cand_multi = (
+            "def _ok(): return True\n"
+            "def solution(data=None):\n"
+            "    n = int(data.strip())\n"
+            "    return '0\\n' if n == 5 else '1 2\\n'\n"
+        )
+        stress_multi = (
+            "def check_valid(inp, out):\n"
+            "    n = int(inp.strip())\n"
+            "    parts = list(map(int, out.split()))\n"
+            "    return len(parts) == 2 and sum(parts) == n\n"
+            "def brute(inp):\n"
+            "    n = int(inp.strip())\n"
+            "    return f'0 {n}\\n'\n"
+            "def gen_small():\n"
+            "    return ['3\\n', '5\\n']\n"
+        )
+        ran_m, issues_m = R._run_sandboxed_competitive_stress(
+            cand_multi, stress_multi, [("3\n", "1 2\n")], is_func_entry=True
+        )
+        self.assertTrue(ran_m)
+        self.assertTrue(any("validator FAILED" in i for i in issues_m), issues_m)
+
+    def test_w24_best4_contradiction_judge_and_plurality_fallback(self):
+        # Expanded \boxed{\text{...}} canonicalization
+        self.assertEqual(R.extract_canonical_short_answer(r"Therefore \boxed{\text{C}}."), "mcq:C")
+        self.assertEqual(R.extract_canonical_short_answer(r"Result: \boxed{\textbf{(H)}}"), "mcq:H")
+
+        router = R.SparkClusterRouter(["http://s1:8091", "http://s2:8091", "http://s3:8091", "http://s4:8091"])
+        # 2-2 split where one candidate has terse `ANSWER: B` + reasoning_content -> contradiction judge runs with temp=0.25 & 14336 budget
+        c_a1 = {"choices": [{"message": {"content": "By conservation law, ANSWER: A"}}], "usage": {"prompt_tokens": 20, "completion_tokens": 50}}
+        c_a2 = {"choices": [{"message": {"content": "Derivation gives ANSWER: A"}}], "usage": {"prompt_tokens": 20, "completion_tokens": 50}}
+        c_b1 = {"choices": [{"message": {"content": "ANSWER: B", "reasoning_content": "Sign convention flips factor of 2, giving B."}}], "usage": {"prompt_tokens": 20, "completion_tokens": 60}}
+        c_b2 = {"choices": [{"message": {"content": "Checking limits gives ANSWER: B"}}], "usage": {"prompt_tokens": 20, "completion_tokens": 55}}
+        judge_ok = {"choices": [{"message": {"content": "Sign check falsifies A.\nANSWER: B"}}], "usage": {"prompt_tokens": 200, "completion_tokens": 120}}
+
+        seen_bodies = []
+
+        def _fake_split(url, body, timeout=None):
+            seen_bodies.append(body)
+            idx = len(seen_bodies) - 1
+            resps = [c_a1, c_a2, c_b1, c_b2, judge_ok]
+            return 200, json.dumps(resps[idx]).encode(), {}
+
+        with mock.patch.object(R, "_post_json", side_effect=_fake_split):
+            code, out = R.run_best_of_n_consensus(
+                router,
+                {
+                    "model": "qwen4-35b-a3b-best4",
+                    "reasoning_effort": "xhigh",
+                    "max_tokens": 65536,
+                    "messages": [{"role": "user", "content": "Which option A-D holds?"}],
+                },
+                4,
+                "user:mcq",
+            )
+        self.assertEqual(code, 200)
+        self.assertEqual(out["qwen4_best_of_n"]["mode"], "contradiction_judge")
+        self.assertIn("ANSWER: B", out["choices"][0]["message"]["content"])
+        judge_req = seen_bodies[-1]
+        self.assertAlmostEqual(judge_req["temperature"], 0.25)
+        self.assertEqual(judge_req["reasoning_budget_tokens"], 14336)
+        self.assertEqual(judge_req["max_tokens"], 18432)
+        judge_prompt = judge_req["messages"][-1]["content"]
+        self.assertIn("CONTRADICTION-AWARE ELIMINATION PROTOCOL", judge_prompt)
+        self.assertIn("Sign convention flips factor of 2", judge_prompt)
+        self.assertNotIn("[AST clean]", judge_prompt)
+
+        # Plurality fallback on 2-1-1 split if judge fails/returns unparsed text (must pick 2-vote option, NOT Candidate 0!)
+        c_x = {"choices": [{"message": {"content": "ANSWER: A"}}], "usage": {"prompt_tokens": 20, "completion_tokens": 20}}
+        c_y = {"choices": [{"message": {"content": "ANSWER: C"}}], "usage": {"prompt_tokens": 20, "completion_tokens": 20}}
+        c_z = {"choices": [{"message": {"content": "ANSWER: D"}}], "usage": {"prompt_tokens": 20, "completion_tokens": 20}}
+        judge_unparsed = {"choices": [{"message": {"content": "Unable to decide."}}], "usage": {"prompt_tokens": 100, "completion_tokens": 10}}
+        with mock.patch.object(
+            R,
+            "_post_json",
+            side_effect=[
+                (200, json.dumps(c_x).encode(), {}),
+                (200, json.dumps(c_y).encode(), {}),
+                (200, json.dumps(c_y).encode(), {}),
+                (200, json.dumps(c_z).encode(), {}),
+                (200, json.dumps(judge_unparsed).encode(), {}),
+            ],
+        ):
+            code_fb, out_fb = R.run_best_of_n_consensus(
+                router,
+                {"model": "qwen4-35b-a3b-best4", "messages": [{"role": "user", "content": "Pick A-D"}]},
+                4,
+                "user:mcq2",
+            )
+        self.assertEqual(code_fb, 200)
+        self.assertEqual(out_fb["qwen4_best_of_n"]["mode"], "fallback_clean")
+        self.assertIn("ANSWER: C", out_fb["choices"][0]["message"]["content"])
+
+        # Mathematically exact 3-then-1 early-unanimity short-circuit: 3 unanimous votes skips 4th call & releases backend cleanly
+        c_u = {"choices": [{"message": {"content": "Final answer.\nANSWER: D"}}], "usage": {"prompt_tokens": 20, "completion_tokens": 30}}
+        with mock.patch.object(R, "_post_json", return_value=(200, json.dumps(c_u).encode(), {})) as m_u:
+            code_u, out_u = R.run_best_of_n_consensus(
+                router,
+                {"model": "qwen4-35b-a3b-best4", "reasoning_effort": "xhigh", "max_tokens": 65536, "messages": [{"role": "user", "content": "Pick A-D"}]},
+                4,
+                "user:unam",
+            )
+        self.assertEqual(code_u, 200)
+        self.assertEqual(m_u.call_count, 3)
+        self.assertEqual(out_u["qwen4_best_of_n"]["mode"], "majority_vote")
+        self.assertEqual(out_u["qwen4_best_of_n"]["consensus"], "mcq:D")
+        self.assertTrue(all(b.inflight == 0 for b in router.backends))
+
     def test_router_source_opsec_and_zero_benchmark_contamination(self):
         src = (ROOT / "router" / "qwen4_router.py").read_text(encoding="utf-8")
         self.assertEqual(audit_opsec(src), [], "OpSec check failed on router/qwen4_router.py")
         low = src.lower()
-        for forbidden_tok in ("paddockcore", "4-muster", "vulcanbench", "ifeval", "humaneval", "bfcl", "apps_comp"):
+        for forbidden_tok in ("paddockcore", "4-muster", "vulcanbench", "ifeval", "humaneval", "bfcl", "apps_comp", "gpqa", "mmlu"):
             self.assertNotIn(forbidden_tok, low, f"Benchmark-specific token {forbidden_tok!r} leaked into router!")
 
 

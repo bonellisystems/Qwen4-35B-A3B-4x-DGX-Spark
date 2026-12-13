@@ -1640,9 +1640,62 @@ try:
                     issues.append(f"Doctest #{idx} `{src}` raised {type(exc).__name__}: {exc}")
     elif mode == "stdin_stdout":
         import inspect as _inspect
+        import math as _math
+        import traceback as _tb
         examples = case["io_examples"]
         total = len(examples)
         compiled = compile(code, "<candidate>", "exec")
+
+        def _invoke_entry_fn(_ns, _inp, _buf):
+            _fn = None
+            for _nm in ("solution", "solve", "main"):
+                _cand_fn = _ns.get(_nm)
+                if callable(_cand_fn) and getattr(_cand_fn, "__module__", None) in (None, "__main__", "__candidate__"):
+                    _fn = _cand_fn
+                    break
+            if _fn is None:
+                _callables = [
+                    v for k, v in _ns.items()
+                    if callable(v) and not k.startswith("_") and getattr(v, "__module__", None) in (None, "__main__", "__candidate__")
+                ]
+                if len(_callables) == 1:
+                    _fn = _callables[0]
+            if _fn is None:
+                return ""
+            try:
+                _sig = _inspect.signature(_fn)
+                _min_p = 0
+                _max_p = 0
+                for _p in _sig.parameters.values():
+                    if _p.kind in (_inspect.Parameter.POSITIONAL_ONLY, _inspect.Parameter.POSITIONAL_OR_KEYWORD):
+                        _max_p += 1
+                        if _p.default is _inspect.Parameter.empty:
+                            _min_p += 1
+                    elif _p.kind == _inspect.Parameter.VAR_POSITIONAL:
+                        _max_p = 99
+            except Exception:
+                _min_p, _max_p = 1, 1
+            if _min_p <= 1 <= _max_p:
+                _ret = _fn(_inp)
+            elif _min_p == 0:
+                _ret = _fn()
+            else:
+                return ""
+            return _buf.getvalue() or ("" if _ret is None else str(_ret))
+
+        def _outputs_match(_got, _exp):
+            if _got == _exp:
+                return True
+            if _got and _exp and ("\n" not in _got) and ("\n" not in _exp) and (" " not in _got) and (" " not in _exp):
+                if any(ch in _got or ch in _exp for ch in (".", "e", "E")):
+                    try:
+                        _gf, _ef = float(_got), float(_exp)
+                        if _math.isfinite(_gf) and _math.isfinite(_ef):
+                            return abs(_gf - _ef) <= 1e-5 * max(1.0, abs(_ef))
+                    except Exception:
+                        pass
+            return False
+
         for idx, (inp, exp_out) in enumerate(examples, 1):
             old_in, old_out = sys.stdin, sys.stdout
             sys.stdin = io.StringIO(inp)
@@ -1653,26 +1706,10 @@ try:
                 exec(compiled, ns)
                 got_out = out_buf.getvalue()
                 if not got_out.strip():
-                    # Support single-argument entry functions (e.g. `def solution(s):`) when no top-level stdin runner ran
-                    callables = [
-                        v for k, v in ns.items()
-                        if callable(v) and not k.startswith("_") and getattr(v, "__module__", None) in (None, "__main__")
-                    ]
-                    if len(callables) == 1:
-                        try:
-                            sig = _inspect.signature(callables[0])
-                            req_params = [
-                                p for p in sig.parameters.values()
-                                if p.default is _inspect.Parameter.empty and p.kind in (_inspect.Parameter.POSITIONAL_ONLY, _inspect.Parameter.POSITIONAL_OR_KEYWORD)
-                            ]
-                            if len(req_params) == 1:
-                                ret_v = callables[0](inp)
-                                got_out = out_buf.getvalue() or ("" if ret_v is None else str(ret_v))
-                        except Exception:
-                            pass
+                    got_out = _invoke_entry_fn(ns, inp, out_buf)
                 got_norm = "\n".join(ln.rstrip() for ln in got_out.strip().splitlines())
                 exp_norm = "\n".join(ln.rstrip() for ln in exp_out.strip().splitlines())
-                if got_norm == exp_norm:
+                if _outputs_match(got_norm, exp_norm):
                     passed += 1
                 else:
                     issues.append(
@@ -1683,14 +1720,21 @@ try:
                     got_out = out_buf.getvalue()
                     got_norm = "\n".join(ln.rstrip() for ln in got_out.strip().splitlines())
                     exp_norm = "\n".join(ln.rstrip() for ln in exp_out.strip().splitlines())
-                    if got_norm == exp_norm:
+                    if _outputs_match(got_norm, exp_norm):
                         passed += 1
                     else:
                         issues.append(f"Sample I/O #{idx} mismatch: expected {exp_norm[:160]!r}, got {got_norm[:160]!r}")
                 else:
                     issues.append(f"Sample I/O #{idx} exited with code {se.code}")
             except Exception as exc:
-                issues.append(f"Sample I/O #{idx} raised {type(exc).__name__}: {exc}")
+                _loc = ""
+                try:
+                    _frames = [f for f in _tb.extract_tb(exc.__traceback__) if f.filename == "<candidate>"]
+                    if _frames:
+                        _loc = f" at line {_frames[-1].lineno}"
+                except Exception:
+                    pass
+                issues.append(f"Sample I/O #{idx} raised {type(exc).__name__}{_loc}: {exc}")
             finally:
                 sys.stdin, sys.stdout = old_in, old_out
 finally:
@@ -2001,25 +2045,41 @@ def _run_cand(inp_str):
     try:
         ns = {"__name__": "__candidate__" if is_func else "__main__"}
         exec(cand_compiled, ns)
-        if is_func and callable(ns.get("solution")):
-            ret = ns["solution"](inp_str)
-            out = "" if ret is None else str(ret)
-            return out if out else buf.getvalue()
         got = buf.getvalue()
         if not got.strip():
-            callables = [
-                v for k, v in ns.items()
-                if callable(v) and not k.startswith("_") and getattr(v, "__module__", None) in (None, "__main__", "__candidate__")
-            ]
-            if len(callables) == 1:
+            fn = None
+            for nm in ("solution", "solve", "main"):
+                cand_fn = ns.get(nm)
+                if callable(cand_fn) and getattr(cand_fn, "__module__", None) in (None, "__main__", "__candidate__"):
+                    fn = cand_fn
+                    break
+            if fn is None:
+                callables = [
+                    v for k, v in ns.items()
+                    if callable(v) and not k.startswith("_") and getattr(v, "__module__", None) in (None, "__main__", "__candidate__")
+                ]
+                if len(callables) == 1:
+                    fn = callables[0]
+            if fn is not None:
                 try:
-                    sig = inspect.signature(callables[0])
-                    req = [p for p in sig.parameters.values() if p.default is inspect.Parameter.empty]
-                    if len(req) == 1:
-                        ret = callables[0](inp_str)
-                        got = buf.getvalue() or ("" if ret is None else str(ret))
+                    sig = inspect.signature(fn)
+                    min_p = 0
+                    max_p = 0
+                    for p in sig.parameters.values():
+                        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
+                            max_p += 1
+                            if p.default is inspect.Parameter.empty:
+                                min_p += 1
+                        elif p.kind == inspect.Parameter.VAR_POSITIONAL:
+                            max_p = 99
                 except Exception:
-                    pass
+                    min_p, max_p = 1, 1
+                if min_p <= 1 <= max_p:
+                    ret = fn(inp_str)
+                    got = buf.getvalue() or ("" if ret is None else str(ret))
+                elif min_p == 0:
+                    ret = fn()
+                    got = buf.getvalue() or ("" if ret is None else str(ret))
         return got
     except SystemExit as se:
         if se.code in (None, 0):
@@ -2038,22 +2098,7 @@ try:
     gen_large = s_ns.get("gen_large") if callable(s_ns.get("gen_large")) else None
     check_valid = s_ns.get("check_valid") if callable(s_ns.get("check_valid")) else None
 
-    # Stage 1: Sanity-gate brute_fn and check_valid on ALL public sample examples!
-    brute_trusted = False
-    if brute_fn and public_io:
-        all_ok = True
-        for p_in, p_exp in public_io:
-            try:
-                t_b = time.monotonic()
-                b_out = brute_fn(p_in)
-                if time.monotonic() - t_b > 0.6 or _norm(b_out) != _norm(p_exp):
-                    all_ok = False
-                    break
-            except Exception:
-                all_ok = False
-                break
-        brute_trusted = all_ok
-
+    # Stage 1: Sanity-gate check_valid and brute_fn on public sample examples!
     check_trusted = False
     if check_valid and public_io:
         all_ck = True
@@ -2066,6 +2111,35 @@ try:
                 all_ck = False
                 break
         check_trusted = all_ck
+
+    brute_trusted = False
+    if brute_fn and public_io:
+        all_ok = True
+        matched_cnt = 0
+        for p_in, p_exp in public_io:
+            try:
+                t_b = time.monotonic()
+                b_out = brute_fn(p_in)
+                dt_b = time.monotonic() - t_b
+                if dt_b > 0.6:
+                    if len(p_in) > 120:
+                        continue
+                    all_ok = False
+                    break
+                ok_pub = (_norm(b_out) == _norm(p_exp))
+                if not ok_pub and check_trusted:
+                    try:
+                        ok_pub = bool(check_valid(p_in, b_out))
+                    except Exception:
+                        ok_pub = False
+                if not ok_pub:
+                    all_ok = False
+                    break
+                matched_cnt += 1
+            except Exception:
+                all_ok = False
+                break
+        brute_trusted = all_ok and (matched_cnt >= 1)
 
     # Stage 2: Small-input differential + crash tests
     if gen_small:
@@ -2542,12 +2616,15 @@ def extract_canonical_short_answer(text: str) -> str | None:
     s = (text or "").strip()
     if not s:
         return None
-    # Match last \boxed{...} supporting one level of nested braces
+    # Match last \boxed{...} supporting one level of nested braces (incl. \text{B} / \textbf{B})
     boxed = re.findall(r"\\boxed\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}", s)
     if boxed:
         ans = re.sub(r"\s+", "", boxed[-1].strip()).strip("$")
+        m_wrap = re.fullmatch(r"\\(?:text|textbf|mathrm|mathbf|operatorname)\{([^{}]+)\}", ans)
+        if m_wrap:
+            ans = m_wrap.group(1).strip()
         if ans:
-            m_let = re.fullmatch(r"\(?([A-Ja-j])\)?", ans)
+            m_let = re.fullmatch(r"\(?([A-Ja-j])\)?\.?", ans)
             if m_let:
                 return f"mcq:{m_let.group(1).upper()}"
             if re.fullmatch(r"-?\d+", ans):
@@ -3671,12 +3748,12 @@ def _synthesize_and_run_competitive_stress_test(
         sbody = _normalize_backend_body(orig_payload)
         sbody["messages"] = stress_msgs
         sbody["stream"] = False
-        sbody["temperature"] = 0.0
-        sbody["reasoning_effort"] = "low"
+        sbody["temperature"] = 0.2
+        sbody["reasoning_effort"] = "medium"
         orig_ctk = dict(orig_payload.get("chat_template_kwargs") or {})
-        sbody["chat_template_kwargs"] = {**orig_ctk, "enable_thinking": True, "reasoning_effort": "low"}
-        sbody["reasoning_budget_tokens"] = 1280
-        sbody["max_tokens"] = min(2816, max(1536, rem_budget // 2))
+        sbody["chat_template_kwargs"] = {**orig_ctk, "enable_thinking": True, "reasoning_effort": "medium"}
+        sbody["reasoning_budget_tokens"] = 2048
+        sbody["max_tokens"] = min(3584, max(2048, rem_budget // 2))
         try:
             st, raw, _ = _post_json(f"{backend.url}/v1/chat/completions", sbody)
         except Exception:
@@ -3699,7 +3776,7 @@ def _synthesize_and_run_competitive_stress_test(
         except SyntaxError:
             return False, [], comp, None
 
-    is_func_entry = (code_verify.kind == "assert") and bool(re.search(r"^\s*def\s+solution\s*\(", cand_code, re.M))
+    is_func_entry = bool(re.search(r"^\s*def\s+solution\s*\(", cand_code, re.M))
     ran, issues = _run_sandboxed_competitive_stress(
         cand_code,
         stress_code,
@@ -3743,11 +3820,22 @@ def run_best_of_n_consensus(
 
     default_model_label = orig_payload.get("model") or (BEST4_MODEL_NAME if n >= 4 else BEST3_MODEL_NAME)
 
+    user_text = extract_user_text(orig_payload)
+    is_code_task = bool(
+        _extract_prompt_target_function(user_text)
+        or extract_prompt_assert_tests(user_text)
+        or extract_prompt_io_examples(user_text)
+    )
+    orig_max_req = int(orig_payload.get("max_tokens") or 1024)
+
     def _run_cand(idx: int, b: BackendState) -> tuple[int, dict[str, Any] | None, float]:
         tb0 = time.perf_counter()
         cb = dict(base_body)
         if orig_temp is None or (isinstance(orig_temp, (int, float)) and float(orig_temp) == 0.0):
             cb["temperature"] = cand_temps[idx] if idx < len(cand_temps) else cand_temps[-1]
+        if n >= 4 and thinking_on and not is_code_task and orig_max_req >= 32768 and "reasoning_budget_tokens" not in cb:
+            cb["reasoning_budget_tokens"] = 24576
+            cb["max_tokens"] = 28672
         cb["seed"] = 42 + idx * 997
         ok_c = False
         try:
@@ -3762,8 +3850,13 @@ def run_best_of_n_consensus(
 
     candidates: list[dict[str, Any]] = []
     last_err: tuple[int, dict[str, Any]] = (502, {"error": "all best-of-n candidates failed"})
-    with concurrent.futures.ThreadPoolExecutor(max_workers=n) as ex:
-        futs = [ex.submit(_run_cand, i, b) for i, b in enumerate(chosen_backends)]
+    # Mathematically exact 3-then-1 early-unanimity short-circuit for non-code -best4:
+    # if Candidates 1..3 all extract the EXACT same canonical short answer (3/3 unanimous),
+    # then Candidate 4 cannot alter the >=3/4 majority outcome -> skip Candidate 4 cleanly!
+    use_staged_best4 = (n == 4 and len(chosen_backends) == 4 and not is_code_task)
+    first_batch = chosen_backends[:3] if use_staged_best4 else chosen_backends
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(first_batch)) as ex:
+        futs = [ex.submit(_run_cand, i, b) for i, b in enumerate(first_batch)]
         for fut in futs:
             st, obj, _ = fut.result()
             if st == 200 and isinstance(obj, dict):
@@ -3771,18 +3864,40 @@ def run_best_of_n_consensus(
             elif isinstance(obj, dict):
                 last_err = (st, obj)
 
+    if use_staged_best4:
+        early_votes: list[str] = []
+        for c in candidates:
+            m_c = ((c.get("choices") or [{}])[0]).get("message") or {}
+            cv_c = extract_canonical_short_answer((m_c.get("content") or "").strip())
+            if cv_c:
+                early_votes.append(cv_c)
+        unanimous_3 = (len(candidates) == 3 and len(early_votes) == 3 and len(set(early_votes)) == 1)
+        if unanimous_3:
+            # Release the reserved 4th backend slot cleanly without issuing a redundant request
+            router.release_backend(chosen_backends[3], True, 0.0)
+        else:
+            st4, obj4, _ = _run_cand(3, chosen_backends[3])
+            if st4 == 200 and isinstance(obj4, dict):
+                candidates.append(obj4)
+            elif isinstance(obj4, dict):
+                last_err = (st4, obj4)
+
     if not candidates:
         return last_err
 
-    # Extract contents & check for clean majority consensus on boxed math / MCQ answers (0 extra latency!)
-    user_text = extract_user_text(orig_payload)
+    # Extract contents, reasoning excerpts & check for clean majority consensus on boxed math / MCQ answers (0 extra latency!)
     contents: list[str] = []
+    reasonings: list[str] = []
+    cand_votes: list[str | None] = []
     votes: list[tuple[int, str]] = []
     for i, c in enumerate(candidates):
         msg = ((c.get("choices") or [{}])[0]).get("message") or {}
         txt = (msg.get("content") or "").strip()
+        rc = (msg.get("reasoning_content") or "").strip()
         contents.append(txt)
+        reasonings.append(rc)
         canon = extract_canonical_short_answer(txt)
+        cand_votes.append(canon)
         if canon:
             votes.append((i, canon))
 
@@ -3935,28 +4050,61 @@ def run_best_of_n_consensus(
         return 200, winner
 
     best_cand_passed = max((v.passed for v in cand_verifs if v.ran), default=0)
+    is_short_answer_split = (
+        bool(votes)
+        and not any_examples
+        and target_fn is None
+        and not any(_pick_candidate_python_code(t) for t in contents)
+    )
 
-    # Synthesize consensus across candidates + AST, self-containment, prompt-example & differential disagreement table
+    # Synthesize consensus across candidates + AST/self-containment/differential OR structured MCQ/math elimination
     synth_backend = router.select_backend(prefix_key)
     ok_s = False
     ts0 = time.perf_counter()
     try:
         cand_blocks: list[str] = []
         for idx, txt in enumerate(contents):
-            issues = _lint_python_blocks(txt)
-            vr = cand_verifs[idx]
-            tags: list[str] = []
-            tags.append(f"AST warnings: {'; '.join(issues)}" if issues else "AST clean")
-            if vr.self_contained_issues:
-                tags.append(f"Self-containment WARNING: {'; '.join(vr.self_contained_issues[:2])}")
-            if vr.ran and vr.total > 0:
-                if vr.passed == vr.total:
-                    tags.append(f"Prompt examples: PASS {vr.passed}/{vr.total}")
-                else:
-                    tags.append(f"Prompt examples: FAIL {vr.passed}/{vr.total} ({'; '.join(vr.issues[:3])})")
-            note = " [" + " | ".join(tags) + "]"
-            cand_blocks.append(f"=== Candidate {idx + 1}{note} ===\n{txt}")
+            if is_short_answer_split:
+                cv = cand_votes[idx]
+                v_label = cv.split(":", 1)[1] if (cv and ":" in cv) else (cv or "unparsed")
+                body_txt = txt
+                # When a candidate emitted only a terse final line (e.g. `ANSWER: B`), attach its concluding
+                # reasoning excerpt so the tie-breaker verifier can actually audit the underlying derivation.
+                if len(body_txt) < 280 and reasonings[idx]:
+                    tail_r = reasonings[idx][-1400:].strip()
+                    body_txt = f"[Concluding derivation excerpt]\n...{tail_r}\n\n[Final output]\n{body_txt}"
+                cand_blocks.append(f"=== Candidate {idx + 1} [Answer: {v_label}] ===\n{body_txt}")
+            else:
+                issues = _lint_python_blocks(txt)
+                vr = cand_verifs[idx]
+                tags: list[str] = []
+                tags.append(f"AST warnings: {'; '.join(issues)}" if issues else "AST clean")
+                if vr.self_contained_issues:
+                    tags.append(f"Self-containment WARNING: {'; '.join(vr.self_contained_issues[:2])}")
+                if vr.ran and vr.total > 0:
+                    if vr.passed == vr.total:
+                        tags.append(f"Prompt examples: PASS {vr.passed}/{vr.total}")
+                    else:
+                        tags.append(f"Prompt examples: FAIL {vr.passed}/{vr.total} ({'; '.join(vr.issues[:3])})")
+                note = " [" + " | ".join(tags) + "]"
+                cand_blocks.append(f"=== Candidate {idx + 1}{note} ===\n{txt}")
         extra_notes: list[str] = []
+        if is_short_answer_split:
+            split_counts = Counter(v for _, v in votes)
+            tally_str = ", ".join(
+                f"{k.split(':', 1)[1] if ':' in k else k} ({cnt})"
+                for k, cnt in split_counts.most_common()
+            )
+            extra_notes.append(
+                f"COMPETING ANSWER SPLIT across {len(candidates)} independent runs: {tally_str}.\n"
+                "CONTRADICTION-AWARE ELIMINATION PROTOCOL:\n"
+                "1. Pinpoint the EXACT premise, definition, equation, sign/unit convention, or logical step where the competing derivations diverge.\n"
+                "2. Re-read EVERY qualifier in the original question carefully (negations, ordering, boundary conditions, exact definitions).\n"
+                "3. Independently verify the diverging step from first principles using dimensional/unit checks, symmetry or conservation laws, "
+                "limiting/special cases, or direct counterexamples to EXPLICITLY FALSIFY the wrong option(s).\n"
+                "4. Do NOT choose by length or surface confidence; commit to the single option that survives rigorous elimination, "
+                "using the exact final answer format requested by the user."
+            )
         if target_fn is not None:
             extra_notes.append(
                 "IMPORTANT: Put all required `import` statements and helper functions INSIDE the target function body "
@@ -3989,12 +4137,18 @@ def run_best_of_n_consensus(
         sb = _normalize_backend_body(orig_payload)
         sb["messages"] = synth_msgs
         sb["stream"] = False
-        sb["temperature"] = 0.0
+        sb["temperature"] = 0.25 if thinking_on else 0.0
+        sb["seed"] = 2027
         synth_eff = "xhigh" if _effort_rank(re_eff) >= _effort_rank("xhigh") else "high"
         sb["reasoning_effort"] = synth_eff
         sb["chat_template_kwargs"] = {**ctk, "enable_thinking": True, "reasoning_effort": synth_eff}
-        sb["reasoning_budget_tokens"] = 6144 if thinking_on else 2048
-        sb["max_tokens"] = min(max(int(orig_payload.get("max_tokens") or 1024) * 2, 10240 if thinking_on else 4096), 16384)
+        orig_max_req = int(orig_payload.get("max_tokens") or 1024)
+        if is_short_answer_split and thinking_on and orig_max_req >= 32768:
+            sb["reasoning_budget_tokens"] = 14336
+            sb["max_tokens"] = 18432
+        else:
+            sb["reasoning_budget_tokens"] = 6144 if thinking_on else 2048
+            sb["max_tokens"] = min(max(orig_max_req * 2, 10240 if thinking_on else 4096), 16384)
         st_s, raw_s, _ = _post_json(f"{synth_backend.url}/v1/chat/completions", sb)
         ok_s = st_s == 200
         if ok_s:
@@ -4012,7 +4166,8 @@ def run_best_of_n_consensus(
             else:
                 synth_examples_ok = (not any_examples) or (s_verif.ran and s_verif.passed >= best_cand_passed)
             synth_sc_ok = not s_verif.self_contained_issues
-            if s_txt and not _lint_python_blocks(s_txt) and synth_examples_ok and synth_sc_ok:
+            synth_vote_ok = (not is_short_answer_split) or (extract_canonical_short_answer(s_txt) is not None)
+            if s_txt and not _lint_python_blocks(s_txt) and synth_examples_ok and synth_sc_ok and synth_vote_ok:
                 s_resp["model"] = default_model_label
                 s_resp["usage"] = {
                     "prompt_tokens": prompt_toks,
@@ -4023,7 +4178,7 @@ def run_best_of_n_consensus(
                 s_resp["qwen4_best_of_n"] = {
                     "n": n,
                     "valid_candidates": len(candidates),
-                    "mode": "synthesized",
+                    "mode": "contradiction_judge" if is_short_answer_split else "synthesized",
                     "boundary_inputs": len(boundary_calls),
                     "disagreements": len(disagreement_lines),
                     "total_ms": round((time.perf_counter() - t0) * 1000.0, 1),
@@ -4032,22 +4187,27 @@ def run_best_of_n_consensus(
     finally:
         router.release_backend(synth_backend, ok_s, (time.perf_counter() - ts0) * 1000.0)
 
-    # Fallback: prefer all-examples-passing + self-contained + AST-clean + largest behavioral cluster!
-    sig_freq = Counter(s for s in cand_sigs if s is not None)
-    best_idx = 0
-    best_key = (-1, -1, -1, -1, -1, -1)
-    for i, txt in enumerate(contents):
-        if not txt:
-            continue
-        vr = cand_verifs[i]
-        all_ok = 1 if (vr.ran and vr.total > 0 and vr.passed == vr.total) else 0
-        ast_ok = 1 if not _lint_python_blocks(txt) else 0
-        sc_ok = 1 if not vr.self_contained_issues else 0
-        cluster_sz = sig_freq[cand_sigs[i]] if cand_sigs[i] is not None else 0
-        key = (all_ok, vr.passed if vr.ran else 0, sc_ok, ast_ok, cluster_sz, 1)
-        if key > best_key:
-            best_key = key
-            best_idx = i
+    # Fallback: for short-answer splits prefer the plurality vote winner; for code prefer all-examples-passing +
+    # self-contained + AST-clean + largest behavioral cluster!
+    if is_short_answer_split and votes:
+        plur_ans, _ = Counter(v for _, v in votes).most_common(1)[0]
+        best_idx = next(i for i, v in votes if v == plur_ans)
+    else:
+        sig_freq = Counter(s for s in cand_sigs if s is not None)
+        best_idx = 0
+        best_key = (-1, -1, -1, -1, -1, -1)
+        for i, txt in enumerate(contents):
+            if not txt:
+                continue
+            vr = cand_verifs[i]
+            all_ok = 1 if (vr.ran and vr.total > 0 and vr.passed == vr.total) else 0
+            ast_ok = 1 if not _lint_python_blocks(txt) else 0
+            sc_ok = 1 if not vr.self_contained_issues else 0
+            cluster_sz = sig_freq[cand_sigs[i]] if cand_sigs[i] is not None else 0
+            key = (all_ok, vr.passed if vr.ran else 0, sc_ok, ast_ok, cluster_sz, 1)
+            if key > best_key:
+                best_key = key
+                best_idx = i
     winner = dict(candidates[best_idx])
     winner["model"] = default_model_label
     winner["qwen4_best_of_n"] = {"n": n, "valid_candidates": len(candidates), "mode": "fallback_clean", "total_ms": round((time.perf_counter() - t0) * 1000.0, 1)}
@@ -4466,10 +4626,10 @@ def _run_r5_bounded_verification(
         if rem < 2048:
             break
 
-        # Allocate deep per-attempt budget (preserving >=4K answer room!) strictly inside caller's total-token cap!
+        # Allocate paced per-attempt budget (preserving >=4K answer room!) strictly inside caller's total-token cap!
         if orig_max >= 49152:
-            plan_caps = {2: 15360, 3: 16384, 4: 15360, 5: 14336}
-            cap_for_attempt = min(rem, plan_caps.get(attempt, 14336))
+            plan_caps = {2: 12288, 3: 16384, 4: 12288, 5: 10240}
+            cap_for_attempt = min(rem, plan_caps.get(attempt, 10240))
         elif orig_max >= 32768:
             cap_for_attempt = min(rem, 10240 if attempt <= 3 else 8192)
         elif orig_max >= 16384:
@@ -4519,13 +4679,13 @@ def _run_r5_bounded_verification(
             fresh_msgs.append({
                 "role": "user",
                 "content": (
-                    "Note: an earlier attempt failed automated verification:\n"
+                    "Note: earlier attempts failed automated verification:\n"
                     + "\n".join(f"- {d}" for d in diag_parts)
-                    + "\nSolve the problem cleanly from scratch using a completely verified algorithm "
-                    "(Python standard library only, matching exact expected output formatting, whitespace, and numeric precision "
-                    "shown in the prompt's sample tests, with any required imports/helpers INSIDE the function if "
-                    "implementing a single function) and verify every sample & boundary case before answering. "
-                    "Return ONLY the final answer in the exact format originally requested."
+                    + "\nReconsider the core algorithm from first principles using a distinct, provably-correct "
+                    "strategy rather than patching a flawed heuristic. Verify every mathematical invariant, time/space "
+                    "complexity bound, edge case, and exact output formatting on small test cases before writing code "
+                    "(Python standard library only, with any required imports/helpers INSIDE the function if "
+                    "implementing a single function). Return ONLY the final answer in the exact format originally requested."
                 ),
             })
             req_body = _normalize_backend_body(orig_payload)
@@ -4648,8 +4808,14 @@ def _run_r5_bounded_verification(
         if code_k.kind == "doctest" and code_k.issues:
             prev_doctest_issues = tuple(code_k.issues)
 
-        # If ONLY synthesized edge/stress tests disagreed (prompt examples passed 100%, AST + self-contained clean),
-        # do at most 1 audit pass (attempt 2) so a noisy synthesized stress input cannot waste budget in futile loops.
+        # If ONLY non-critical synthesized edge tests disagreed (prompt examples passed 100%, AST + self-contained clean),
+        # stop after Attempt 2; however, if a verified brute-force counterexample, validator failure, TLE, or crash
+        # persists, allow Attempt 3 (fresh algorithmic rethink) before stopping!
+        has_verified_stress_err = any(
+            kw in msg
+            for msg in best_extra_issues
+            for kw in ("counterexample", "validator FAILED", "TLE", "RecursionError", "MemoryError", "timed out", "crashed")
+        )
         if (
             not best_ast
             and not best_code.self_contained_issues
@@ -4657,7 +4823,7 @@ def _run_r5_bounded_verification(
             and best_code.ran
             and best_code.total > 0
             and best_code.passed == best_code.total
-            and attempt >= 2
+            and attempt >= (3 if has_verified_stress_err else 2)
         ):
             break
 

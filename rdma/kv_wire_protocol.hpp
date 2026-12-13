@@ -1,5 +1,5 @@
 // kv_wire_protocol.hpp — Exact Byte-Accurate Basalt Qwen4-35B-A3B Hybrid KV+GDN
-// Wire Container & Checksum Library for 1P+3D ConnectX-7 RDMA Disaggregation.
+// Wire Container & Parallel Checksum Library for 1P+3D ConnectX-7 RDMA Disaggregation.
 //
 // Matches Basalt's live QfnSession / ConversationKv / RunningState layout byte-for-byte:
 //   - src/models/qwen4exp/serve/qfn_slots.cpp      (QfnEngine::slot_running_state, slot_save_cells, slot_direct_state_desc)
@@ -13,10 +13,14 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -42,7 +46,8 @@ enum HeaderFlags : uint32_t {
     kFlagHasPleHist = 1u << 0,
     kFlagHasDraftKv = 1u << 1,
     kFlagCvecOn = 1u << 2,
-    kFlagBenchmarkWrap = 1u << 3,  // Bounded-slab streaming benchmark (payload wrapped across slab)
+    kFlagBenchmarkWrap = 1u << 3,   // Bounded-slab streaming benchmark (payload wrapped across slab)
+    kFlagParallelXxh64 = 1u << 4,   // Deterministic 4 MiB block-Merkle parallel XXH64 payload digest
 };
 
 // Exact Qwen4-35B-A3B (kA3b) ModelGeometry matching Basalt shape.hpp + qsa_real_shapes()
@@ -90,6 +95,11 @@ inline constexpr uint64_t kXxhP2 = 14029467366897019727ULL;
 inline constexpr uint64_t kXxhP3 = 1609587929392839161ULL;
 inline constexpr uint64_t kXxhP4 = 9650029242287828579ULL;
 inline constexpr uint64_t kXxhP5 = 2870177450012600261ULL;
+
+inline constexpr size_t kParallelXxhBlockBytes = 4ULL * 1024ULL * 1024ULL;  // 4 MiB fixed Merkle leaf block
+inline constexpr uint64_t kPayloadHashSeed = 0x517cc1b727220a95ULL;
+inline constexpr uint64_t kParallelXxhBlockSalt = 0x9e3779b97f4a7c15ULL;
+inline constexpr uint64_t kParallelXxhRootSalt = 0x5041525858483634ULL;     // "PARXXH64"
 
 inline uint64_t rotl64(uint64_t x, unsigned r) {
     return (x << r) | (x >> (64u - r));
@@ -224,6 +234,251 @@ inline uint64_t xxh64_bytes(const void* data, size_t bytes, uint64_t seed = 0) {
     Xxh64Stream st(seed);
     st.update(data, bytes);
     return st.digest();
+}
+
+// ============================================================================
+// Deterministic Parallel Block-Merkle XXH64 (4 MiB Fixed Leaves + Fold Root)
+//
+// Properties:
+//   - 100% deterministic & thread-count / chunk-size independent (bit-identical
+//     across 1-thread streaming, N-thread parallel, and wave-pipelined RDMA).
+//   - Full fail-closed 1-bit tamper sensitivity across EVERY byte, block order,
+//     and total byte length.
+//   - Persistent zero-spawn worker pool with dynamic atomic block claiming for
+//     heterogeneous Arm64 P/E-core balance (10x Cortex-X925 + 10x Cortex-A725).
+// ============================================================================
+inline size_t parallel_xxh64_block_count(size_t total_bytes) {
+    return (total_bytes + kParallelXxhBlockBytes - 1ULL) / kParallelXxhBlockBytes;
+}
+
+inline uint64_t parallel_xxh64_block_seed(size_t block_idx, uint64_t seed = kPayloadHashSeed) {
+    return seed ^ ((static_cast<uint64_t>(block_idx) + 1ULL) * kParallelXxhBlockSalt);
+}
+
+inline uint64_t parallel_xxh64_leaf(const uint8_t* base, size_t total_bytes, size_t block_idx,
+                                    uint64_t seed = kPayloadHashSeed) {
+    const size_t off = block_idx * kParallelXxhBlockBytes;
+    const size_t len = std::min<size_t>(kParallelXxhBlockBytes, total_bytes - off);
+    return xxh64_bytes(base + off, len, parallel_xxh64_block_seed(block_idx, seed));
+}
+
+inline uint64_t parallel_xxh64_finalize(const uint64_t* leaves, size_t n_blocks,
+                                        uint64_t total_bytes, uint64_t seed = kPayloadHashSeed) {
+    Xxh64Stream root(seed ^ kParallelXxhRootSalt);
+    const uint64_t meta[2] = {total_bytes, static_cast<uint64_t>(kParallelXxhBlockBytes)};
+    root.update(meta, sizeof(meta));
+    if (n_blocks > 0 && leaves != nullptr) {
+        root.update(leaves, n_blocks * sizeof(uint64_t));
+    }
+    return root.digest();
+}
+
+inline unsigned default_parallel_hash_threads() {
+    if (const char* env = std::getenv("QWEN4_RDMA_HASH_THREADS"); env && *env) {
+        int v = std::atoi(env);
+        if (v >= 1 && v <= 64) return static_cast<unsigned>(v);
+    }
+    const unsigned hw = std::max<unsigned>(1u, std::thread::hardware_concurrency());
+    return std::clamp<unsigned>(hw >= 16u ? 10u : (hw / 2u), 1u, 10u);
+}
+
+class ParallelHashPool {
+public:
+    explicit ParallelHashPool(unsigned n_threads = 0) {
+        const unsigned total = (n_threads > 0) ? n_threads : default_parallel_hash_threads();
+        total_threads_ = std::max<unsigned>(1u, total);
+        const unsigned helpers = total_threads_ - 1u;
+        workers_.reserve(helpers);
+        for (unsigned i = 0; i < helpers; ++i) {
+            workers_.emplace_back([this]() { worker_loop(); });
+        }
+    }
+
+    ~ParallelHashPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            ++gen_;
+        }
+        cv_.notify_all();
+        for (auto& th : workers_) {
+            if (th.joinable()) th.join();
+        }
+    }
+
+    ParallelHashPool(const ParallelHashPool&) = delete;
+    ParallelHashPool& operator=(const ParallelHashPool&) = delete;
+
+    unsigned thread_count() const { return total_threads_; }
+
+    // Hash blocks [blk_lo, blk_hi) of payload [base, base + total_bytes) into leaves[blk_lo..blk_hi-1].
+    void hash_blocks(const void* payload, size_t total_bytes, size_t blk_lo, size_t blk_hi,
+                     uint64_t* leaves, uint64_t seed = kPayloadHashSeed) {
+        if (blk_lo >= blk_hi || leaves == nullptr) return;
+        const auto* base = static_cast<const uint8_t*>(payload);
+        const size_t count = blk_hi - blk_lo;
+        if (count <= 1 || workers_.empty()) {
+            for (size_t b = blk_lo; b < blk_hi; ++b) {
+                leaves[b] = parallel_xxh64_leaf(base, total_bytes, b, seed);
+            }
+            return;
+        }
+
+        std::lock_guard<std::mutex> jlk(job_mu_);
+        const size_t active_helpers = std::min<size_t>(workers_.size(), count - 1);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            job_base_ = base;
+            job_total_bytes_ = total_bytes;
+            job_hi_ = blk_hi;
+            job_leaves_ = leaves;
+            job_seed_ = seed;
+            next_blk_.store(blk_lo, std::memory_order_relaxed);
+            active_helpers_ = workers_.size();
+            done_helpers_.store(0, std::memory_order_relaxed);
+            (void)active_helpers;
+            ++gen_;
+        }
+        cv_.notify_all();
+
+        // Calling thread participates in dynamic work stealing alongside pool helpers
+        run_job_slice();
+
+        // Wait for all helpers to complete their final claimed block
+        std::unique_lock<std::mutex> lk(done_mu_);
+        done_cv_.wait(lk, [&]() {
+            return done_helpers_.load(std::memory_order_acquire) >= active_helpers_;
+        });
+    }
+
+    uint64_t hash_all(const void* payload, size_t total_bytes, uint64_t seed = kPayloadHashSeed) {
+        const size_t n_blocks = parallel_xxh64_block_count(total_bytes);
+        if (n_blocks == 0) {
+            return parallel_xxh64_finalize(nullptr, 0, 0, seed);
+        }
+        std::vector<uint64_t> leaves(n_blocks, 0);
+        hash_blocks(payload, total_bytes, 0, n_blocks, leaves.data(), seed);
+        return parallel_xxh64_finalize(leaves.data(), n_blocks, total_bytes, seed);
+    }
+
+private:
+    void run_job_slice() {
+        const uint8_t* base = job_base_;
+        const size_t total_bytes = job_total_bytes_;
+        const size_t hi = job_hi_;
+        uint64_t* leaves = job_leaves_;
+        const uint64_t seed = job_seed_;
+        while (true) {
+            const size_t b = next_blk_.fetch_add(1, std::memory_order_relaxed);
+            if (b >= hi) break;
+            leaves[b] = parallel_xxh64_leaf(base, total_bytes, b, seed);
+        }
+    }
+
+    void worker_loop() {
+        uint64_t seen_gen = 0;
+        while (true) {
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&]() { return stop_ || gen_ != seen_gen; });
+                if (stop_) return;
+                seen_gen = gen_;
+            }
+            run_job_slice();
+            if (done_helpers_.fetch_add(1, std::memory_order_acq_rel) + 1 >= active_helpers_) {
+                std::lock_guard<std::mutex> dlk(done_mu_);
+                done_cv_.notify_one();
+            }
+        }
+    }
+
+    unsigned total_threads_ = 1;
+    std::vector<std::thread> workers_;
+    std::mutex job_mu_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::mutex done_mu_;
+    std::condition_variable done_cv_;
+    bool stop_ = false;
+    uint64_t gen_ = 0;
+    const uint8_t* job_base_ = nullptr;
+    size_t job_total_bytes_ = 0;
+    size_t job_hi_ = 0;
+    uint64_t* job_leaves_ = nullptr;
+    uint64_t job_seed_ = 0;
+    size_t active_helpers_ = 0;
+    std::atomic<size_t> next_blk_{0};
+    std::atomic<size_t> done_helpers_{0};
+};
+
+inline ParallelHashPool& global_hash_pool() {
+    static ParallelHashPool pool;
+    return pool;
+}
+
+inline uint64_t xxh64_parallel_bytes(const void* data, size_t bytes, uint64_t seed = kPayloadHashSeed) {
+    return global_hash_pool().hash_all(data, bytes, seed);
+}
+
+// Streaming chunk-size-independent twin of xxh64_parallel_bytes() (bit-identical digest).
+class ParallelXxh64Stream {
+public:
+    explicit ParallelXxh64Stream(uint64_t seed = kPayloadHashSeed) { reset(seed); }
+
+    void reset(uint64_t seed = kPayloadHashSeed) {
+        seed_ = seed;
+        total_bytes_ = 0;
+        cur_block_idx_ = 0;
+        cur_filled_ = 0;
+        leaves_.clear();
+        cur_hasher_.reset(parallel_xxh64_block_seed(0, seed_));
+    }
+
+    void update(const void* data, size_t len) {
+        if (len == 0) return;
+        const auto* p = static_cast<const uint8_t*>(data);
+        size_t rem = len;
+        total_bytes_ += static_cast<uint64_t>(len);
+        while (rem > 0) {
+            const size_t space = kParallelXxhBlockBytes - cur_filled_;
+            const size_t take = std::min<size_t>(rem, space);
+            cur_hasher_.update(p, take);
+            p += take;
+            rem -= take;
+            cur_filled_ += take;
+            if (cur_filled_ == kParallelXxhBlockBytes) {
+                leaves_.push_back(cur_hasher_.digest());
+                ++cur_block_idx_;
+                cur_filled_ = 0;
+                cur_hasher_.reset(parallel_xxh64_block_seed(cur_block_idx_, seed_));
+            }
+        }
+    }
+
+    uint64_t digest() const {
+        if (cur_filled_ == 0) {
+            return parallel_xxh64_finalize(leaves_.data(), leaves_.size(), total_bytes_, seed_);
+        }
+        std::vector<uint64_t> all = leaves_;
+        all.push_back(cur_hasher_.digest());
+        return parallel_xxh64_finalize(all.data(), all.size(), total_bytes_, seed_);
+    }
+
+private:
+    uint64_t seed_ = kPayloadHashSeed;
+    uint64_t total_bytes_ = 0;
+    size_t cur_block_idx_ = 0;
+    size_t cur_filled_ = 0;
+    std::vector<uint64_t> leaves_;
+    Xxh64Stream cur_hasher_;
+};
+
+inline uint64_t compute_payload_xxh64(const void* data, size_t bytes, uint32_t header_flags,
+                                      uint64_t seed = kPayloadHashSeed) {
+    if ((header_flags & kFlagParallelXxh64) != 0) {
+        return xxh64_parallel_bytes(data, bytes, seed);
+    }
+    return xxh64_bytes(data, bytes, seed);
 }
 
 inline uint64_t geometry_hash64(const Qwen4Geometry& g) {
@@ -458,7 +713,7 @@ inline uint64_t compute_header_xxh64(const KvStateHeader& h) {
 inline void fill_header_from_layout(KvStateHeader& h, const SessionStateLayout& lay,
                                     uint64_t session_id, int32_t slot_id, int32_t last_token,
                                     uint64_t model_sha, uint64_t prefix_hash,
-                                    uint64_t payload_xxh64, uint32_t extra_flags = 0,
+                                    uint64_t payload_xxh64, uint32_t extra_flags = kFlagParallelXxh64,
                                     const Qwen4Geometry& g = Qwen4Geometry{}) {
     std::memset(&h, 0, sizeof(h));
     std::memcpy(h.magic, kWireMagic, 8);

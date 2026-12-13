@@ -21,11 +21,14 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cinttypes>
+#include <condition_variable>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fcntl.h>
 #include <fstream>
 #include <functional>
@@ -267,6 +270,7 @@ struct ParsedRequestJson {
     bool has_messages = false;
     bool has_tools = false;
     bool has_multimodal = false;
+    size_t prompt_chars = 0;
     std::string prefix_key;
 };
 
@@ -285,30 +289,35 @@ public:
         }
     }
 
-    bool parse_string(std::string* out) {
+    bool parse_string(std::string* out, size_t* out_decoded_len = nullptr) {
         if (pos_ >= s_.size() || s_[pos_] != '"') return fail("expected '\"'");
         ++pos_;
         if (out) out->clear();
+        size_t decoded_len = 0;
         while (pos_ < s_.size()) {
             unsigned char c = static_cast<unsigned char>(s_[pos_++]);
-            if (c == '"') return true;
+            if (c == '"') {
+                if (out_decoded_len) *out_decoded_len = decoded_len;
+                return true;
+            }
             if (c < 0x20) return fail("unescaped control character in string");
             if (c == '\\') {
                 if (pos_ >= s_.size()) return fail("truncated escape");
                 char e = s_[pos_++];
                 switch (e) {
-                    case '"': if (out) out->push_back('"'); break;
-                    case '\\': if (out) out->push_back('\\'); break;
-                    case '/': if (out) out->push_back('/'); break;
-                    case 'b': if (out) out->push_back('\b'); break;
-                    case 'f': if (out) out->push_back('\f'); break;
-                    case 'n': if (out) out->push_back('\n'); break;
-                    case 'r': if (out) out->push_back('\r'); break;
-                    case 't': if (out) out->push_back('\t'); break;
+                    case '"': if (out) out->push_back('"'); ++decoded_len; break;
+                    case '\\': if (out) out->push_back('\\'); ++decoded_len; break;
+                    case '/': if (out) out->push_back('/'); ++decoded_len; break;
+                    case 'b': if (out) out->push_back('\b'); ++decoded_len; break;
+                    case 'f': if (out) out->push_back('\f'); ++decoded_len; break;
+                    case 'n': if (out) out->push_back('\n'); ++decoded_len; break;
+                    case 'r': if (out) out->push_back('\r'); ++decoded_len; break;
+                    case 't': if (out) out->push_back('\t'); ++decoded_len; break;
                     case 'u': {
                         uint32_t cp = 0;
                         if (!parse_hex4(cp)) return fail("invalid \\uXXXX escape");
                         if (out) append_utf8(*out, cp);
+                        decoded_len += (cp <= 0x7F) ? 1u : (cp <= 0x7FF ? 2u : 3u);
                         break;
                     }
                     default:
@@ -316,6 +325,7 @@ public:
                 }
             } else {
                 if (out) out->push_back(static_cast<char>(c));
+                ++decoded_len;
             }
         }
         return fail("unterminated string");
@@ -479,7 +489,8 @@ private:
     std::string err_;
 };
 
-bool parse_message_content_array(JsonScanner& sc, std::string& text_out, bool& multimodal, bool capture_text) {
+bool parse_message_content_array(JsonScanner& sc, std::string& text_out, bool& multimodal,
+                                 bool capture_text, size_t& prompt_chars) {
     // Current char is '['
     sc.advance();
     sc.skip_ws();
@@ -494,6 +505,7 @@ bool parse_message_content_array(JsonScanner& sc, std::string& text_out, bool& m
             sc.skip_ws();
             std::string ptype;
             std::string ptext;
+            size_t ptext_len = 0;
             if (sc.peek() != '}') {
                 while (true) {
                     sc.skip_ws();
@@ -505,8 +517,8 @@ bool parse_message_content_array(JsonScanner& sc, std::string& text_out, bool& m
                     sc.skip_ws();
                     if (pk == "type" && sc.peek() == '"') {
                         if (!sc.parse_string(&ptype)) return false;
-                    } else if (pk == "text" && capture_text && sc.peek() == '"') {
-                        if (!sc.parse_string(&ptext)) return false;
+                    } else if (pk == "text" && sc.peek() == '"') {
+                        if (!sc.parse_string(capture_text ? &ptext : nullptr, &ptext_len)) return false;
                     } else {
                         if (!sc.skip_value(3)) return false;
                     }
@@ -520,9 +532,12 @@ bool parse_message_content_array(JsonScanner& sc, std::string& text_out, bool& m
             if (ptype == "image_url" || ptype == "video_url" || ptype == "input_audio") {
                 multimodal = true;
             }
-            if (capture_text && ptype == "text") {
-                if (!text_out.empty()) text_out.push_back(' ');
-                text_out.append(ptext);
+            if (ptype == "text") {
+                prompt_chars += ptext_len;
+                if (capture_text) {
+                    if (!text_out.empty()) text_out.push_back(' ');
+                    text_out.append(ptext);
+                }
             }
         } else {
             if (!sc.skip_value(2)) return false;
@@ -537,7 +552,8 @@ bool parse_message_content_array(JsonScanner& sc, std::string& text_out, bool& m
     }
 }
 
-bool parse_messages_array(JsonScanner& sc, std::vector<std::string>& prefix_parts, bool& multimodal) {
+bool parse_messages_array(JsonScanner& sc, std::vector<std::string>& prefix_parts, bool& multimodal,
+                          size_t& prompt_chars) {
     if (sc.peek() != '[') return sc.fail("messages must be a list of objects");
     sc.advance();
     sc.skip_ws();
@@ -567,9 +583,11 @@ bool parse_messages_array(JsonScanner& sc, std::vector<std::string>& prefix_part
                     if (!sc.parse_string(&role)) return false;
                 } else if (mk == "content") {
                     if (sc.peek() == '"') {
-                        if (!sc.parse_string(capture ? &content : nullptr)) return false;
+                        size_t clen = 0;
+                        if (!sc.parse_string(capture ? &content : nullptr, &clen)) return false;
+                        prompt_chars += clen;
                     } else if (sc.peek() == '[') {
-                        if (!parse_message_content_array(sc, content, multimodal, capture)) return false;
+                        if (!parse_message_content_array(sc, content, multimodal, capture, prompt_chars)) return false;
                     } else {
                         if (!sc.skip_value(2)) return false;
                     }
@@ -703,17 +721,20 @@ ParsedRequestJson parse_request_json(std::string_view raw) {
                     if (!sc.skip_value(1)) { res.error = "invalid JSON: " + sc.error(); return res; }
                 } else {
                     res.has_messages = true;
-                    if (!parse_messages_array(sc, prefix_parts, res.has_multimodal)) {
+                    if (!parse_messages_array(sc, prefix_parts, res.has_multimodal, res.prompt_chars)) {
                         res.error = sc.error();
                         return res;
                     }
                 }
             } else if (tf.key == "prompt") {
                 if (sc.peek() == '"') {
-                    if (!sc.parse_string(&prompt_str)) { res.error = "invalid JSON: " + sc.error(); return res; }
+                    size_t plen = 0;
+                    if (!sc.parse_string(&prompt_str, &plen)) { res.error = "invalid JSON: " + sc.error(); return res; }
+                    res.prompt_chars += plen;
                 } else {
                     const size_t ps = sc.pos();
                     if (!sc.skip_value(1)) { res.error = "invalid JSON: " + sc.error(); return res; }
+                    res.prompt_chars += (sc.pos() - ps);
                     prompt_str.assign(raw.substr(ps, std::min<size_t>(512, sc.pos() - ps)));
                 }
             } else if (tf.key == "tools") {
@@ -875,6 +896,233 @@ bool resolve_endpoint(Endpoint& ep) {
     return true;
 }
 
+struct SyncHttpResp {
+    int status = 0;
+    std::string body;
+    std::string error;
+};
+
+SyncHttpResp http_call_sync(Endpoint& ep, std::string_view method, std::string_view path,
+                            const std::vector<std::pair<std::string, std::string>>& extra_headers,
+                            std::string_view req_body, int timeout_ms) {
+    SyncHttpResp out;
+    if (!resolve_endpoint(ep)) {
+        out.error = "DNS resolution failed for " + ep.host;
+        return out;
+    }
+    int fd = socket(ep.addr.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        out.error = "socket() failed";
+        return out;
+    }
+    set_tcp_nodelay(fd);
+    auto deadline = Clock::now() + std::chrono::milliseconds(std::max(100, timeout_ms));
+    auto rem_ms = [&]() -> int {
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+        return ms > 0 ? static_cast<int>(ms) : 0;
+    };
+
+    int rc = connect(fd, reinterpret_cast<const sockaddr*>(&ep.addr), ep.addrlen);
+    if (rc < 0 && errno != EINPROGRESS) {
+        out.error = std::string("connect failed: ") + std::strerror(errno);
+        close(fd);
+        return out;
+    }
+    if (rc < 0) {
+        pollfd pfd{fd, POLLOUT, 0};
+        if (poll(&pfd, 1, rem_ms()) <= 0) {
+            out.error = "connect timeout";
+            close(fd);
+            return out;
+        }
+        int so_err = 0;
+        socklen_t sl = sizeof(so_err);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &sl) < 0 || so_err != 0) {
+            out.error = std::string("connect error: ") + std::strerror(so_err ? so_err : errno);
+            close(fd);
+            return out;
+        }
+    }
+
+    std::ostringstream req;
+    req << method << " " << ep.base_path << path << " HTTP/1.1\r\n"
+        << "Host: " << ep.host << ":" << ep.port << "\r\n"
+        << "Connection: close\r\n";
+    if (!req_body.empty() || method == "POST") {
+        req << "Content-Type: application/json\r\n"
+            << "Content-Length: " << req_body.size() << "\r\n";
+    }
+    for (const auto& kv : extra_headers) {
+        req << kv.first << ": " << kv.second << "\r\n";
+    }
+    req << "\r\n";
+    std::string raw_req = req.str();
+    raw_req.append(req_body.data(), req_body.size());
+
+    size_t sent = 0;
+    while (sent < raw_req.size()) {
+        ssize_t w = send(fd, raw_req.data() + sent, raw_req.size() - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (w > 0) {
+            sent += static_cast<size_t>(w);
+        } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            int rm = rem_ms();
+            pollfd pfd{fd, POLLOUT, 0};
+            if (rm <= 0 || poll(&pfd, 1, rm) <= 0) {
+                out.error = "send timeout";
+                close(fd);
+                return out;
+            }
+        } else if (w < 0 && errno == EINTR) {
+            continue;
+        } else {
+            out.error = std::string("send failed: ") + std::strerror(errno);
+            close(fd);
+            return out;
+        }
+    }
+
+    std::string raw_resp;
+    char buf[16384];
+    while (raw_resp.size() < 8ULL * 1024ULL * 1024ULL) {
+        ssize_t n = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+        if (n > 0) {
+            raw_resp.append(buf, static_cast<size_t>(n));
+        } else if (n == 0) {
+            break;
+        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            int rm = rem_ms();
+            pollfd pfd{fd, POLLIN, 0};
+            if (rm <= 0 || poll(&pfd, 1, rm) <= 0) {
+                out.error = "recv timeout";
+                close(fd);
+                return out;
+            }
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            out.error = std::string("recv failed: ") + std::strerror(errno);
+            close(fd);
+            return out;
+        }
+    }
+    close(fd);
+
+    size_t hdr_end = raw_resp.find("\r\n\r\n");
+    if (hdr_end == std::string::npos) {
+        out.error = "malformed HTTP response";
+        return out;
+    }
+    std::string_view hdr(raw_resp.data(), hdr_end);
+    size_t nl = hdr.find("\r\n");
+    std::string_view st_line = (nl == std::string_view::npos) ? hdr : hdr.substr(0, nl);
+    size_t sp1 = st_line.find(' ');
+    if (sp1 == std::string_view::npos) {
+        out.error = "bad status line";
+        return out;
+    }
+    out.status = std::atoi(std::string(st_line.substr(sp1 + 1)).c_str());
+
+    bool is_chunked = false;
+    std::string hdr_lower = to_lower_ascii(hdr);
+    if (hdr_lower.find("transfer-encoding:") != std::string::npos &&
+        hdr_lower.find("chunked") != std::string::npos) {
+        is_chunked = true;
+    }
+    std::string body_raw = raw_resp.substr(hdr_end + 4);
+    if (is_chunked) {
+        size_t p = 0;
+        std::string dec;
+        while (p < body_raw.size()) {
+            size_t crlf = body_raw.find("\r\n", p);
+            if (crlf == std::string::npos) break;
+            uint64_t sz = std::strtoull(body_raw.substr(p, crlf - p).c_str(), nullptr, 16);
+            p = crlf + 2;
+            if (sz == 0) break;
+            if (p + sz > body_raw.size()) break;
+            dec.append(body_raw, p, static_cast<size_t>(sz));
+            p += static_cast<size_t>(sz) + 2;
+        }
+        out.body = std::move(dec);
+    } else {
+        out.body = std::move(body_raw);
+    }
+    return out;
+}
+
+std::string json_extract_str(std::string_view body, std::string_view key) {
+    std::string pat = "\"" + std::string(key) + "\"";
+    size_t p = body.find(pat);
+    if (p == std::string_view::npos) return "";
+    p = body.find(':', p + pat.size());
+    if (p == std::string_view::npos) return "";
+    ++p;
+    while (p < body.size() && (body[p] == ' ' || body[p] == '\t')) ++p;
+    if (p >= body.size() || body[p] != '"') return "";
+    JsonScanner sc(body.substr(p));
+    std::string val;
+    if (!sc.parse_string(&val)) return "";
+    return val;
+}
+
+uint64_t json_extract_u64(std::string_view body, std::string_view key, uint64_t defv) {
+    std::string pat = "\"" + std::string(key) + "\"";
+    size_t p = body.find(pat);
+    if (p == std::string_view::npos) return defv;
+    p = body.find(':', p + pat.size());
+    if (p == std::string_view::npos) return defv;
+    ++p;
+    while (p < body.size() && (body[p] == ' ' || body[p] == '\t')) ++p;
+    if (p >= body.size() || body[p] < '0' || body[p] > '9') return defv;
+    return std::strtoull(std::string(body.substr(p, 32)).c_str(), nullptr, 10);
+}
+
+double json_extract_double(std::string_view body, std::string_view key, double defv) {
+    std::string pat = "\"" + std::string(key) + "\"";
+    size_t p = body.find(pat);
+    if (p == std::string_view::npos) return defv;
+    p = body.find(':', p + pat.size());
+    if (p == std::string_view::npos) return defv;
+    ++p;
+    while (p < body.size() && (body[p] == ' ' || body[p] == '\t')) ++p;
+    if (p >= body.size()) return defv;
+    char* endp = nullptr;
+    std::string tmp(body.substr(p, 32));
+    double v = std::strtod(tmp.c_str(), &endp);
+    return (endp && endp != tmp.c_str()) ? v : defv;
+}
+
+bool json_extract_bool(std::string_view body, std::string_view key, bool defv) {
+    std::string pat = "\"" + std::string(key) + "\"";
+    size_t p = body.find(pat);
+    if (p == std::string_view::npos) return defv;
+    p = body.find(':', p + pat.size());
+    if (p == std::string_view::npos) return defv;
+    ++p;
+    while (p < body.size() && (body[p] == ' ' || body[p] == '\t')) ++p;
+    if (body.substr(p, 4) == "true") return true;
+    if (body.substr(p, 5) == "false") return false;
+    return defv;
+}
+
+std::string hex16_u64(uint64_t v) {
+    char buf[17];
+    std::snprintf(buf, sizeof(buf), "%016" PRIx64, v);
+    return std::string(buf, 16);
+}
+
+struct RdmaDaemonInfo {
+    Endpoint ctrl_ep;
+    std::string rdma_host;
+    uint16_t rdma_port = 18520;
+    std::string direct_shm_path;
+    std::string shm_dir = "/tmp/qwen4_rdma";
+    std::string transport = "rdma";
+    bool healthy = false;
+    bool discovered = false;
+    int64_t last_probe_s = 0;
+    std::mutex mu;
+};
+
 struct Backend {
     std::string name;
     Endpoint ep;
@@ -884,6 +1132,8 @@ struct Backend {
     bool healthy = true;
     double last_health_ms = 0.0;
     double avg_latency_ms = 0.0;
+    std::shared_ptr<RdmaDaemonInfo> rdma;
+    std::mutex shm_mu;  // serializes direct-SHM export/push/import critical section per node
 
     // LIFO keep-alive socket pool (lock-protected, O(1) push/pop)
     std::mutex pool_mu;
@@ -937,6 +1187,9 @@ struct RouterConfig {
     int timeout_ms = 3600000;
     std::string dream_state_dir;
     std::optional<Endpoint> orchestrator_ep;
+    size_t disagg_threshold_chars = 24000;
+    int disagg_workers = 4;
+    int disagg_timeout_ms = 180000;
 };
 
 struct RouterStats {
@@ -944,6 +1197,10 @@ struct RouterStats {
     std::atomic<uint64_t> anthropic_requests{0};
     std::atomic<uint64_t> orchestrated_requests{0};
     std::atomic<uint64_t> neural_loop_requests{0};
+    std::atomic<uint64_t> disagg_requests{0};
+    std::atomic<uint64_t> disagg_fallbacks{0};
+    std::atomic<uint64_t> disagg_handoff_us_total{0};
+    std::atomic<uint64_t> disagg_handoff_count{0};
     std::atomic<uint64_t> dream_reloads{0};
     std::atomic<uint64_t> pool_hits{0};
     std::atomic<uint64_t> pool_misses{0};
@@ -951,13 +1208,31 @@ struct RouterStats {
     int64_t started_at = unix_now_s();
 };
 
+struct DisaggHandoffOutcome {
+    bool ok = false;
+    std::string sid_hex;
+    std::string prefill_name;
+    double handoff_ms = 0.0;
+    double prefill_ms = 0.0;
+    double export_ms = 0.0;
+    double rdma_ms = 0.0;
+    double import_ms = 0.0;
+    std::string reason;
+};
+
 class RouterCore {
 public:
     explicit RouterCore(RouterConfig cfg) : cfg_(std::move(cfg)) {}
 
+    ~RouterCore() {
+        stop_disagg_pool();
+    }
+
     bool init(const std::vector<std::string>& primary_urls,
               const std::vector<std::string>& t2_urls,
-              const std::vector<std::string>& t3_urls) {
+              const std::vector<std::string>& t3_urls,
+              const std::vector<std::string>& prefill_urls = {},
+              const std::vector<std::string>& rdma_daemon_urls = {}) {
         auto add_pool = [&](const std::vector<std::string>& urls,
                             std::vector<std::shared_ptr<Backend>>& dst,
                             const std::string& prefix) -> bool {
@@ -973,7 +1248,78 @@ public:
         if (!add_pool(primary_urls, backends_, "worker-")) return false;
         if (!add_pool(t2_urls, loop_t2_, "loop-t2-")) return false;
         if (!add_pool(t3_urls, loop_t3_, "loop-t3-")) return false;
+        if (!add_pool(prefill_urls, prefill_backends_, "prefill-")) return false;
         if (backends_.empty()) return false;
+
+        // Parse optional --rdma-daemons mapping (either explicit p0=URL,d0=URL or positional P then D)
+        auto make_rdma = [](std::string_view raw) -> std::shared_ptr<RdmaDaemonInfo> {
+            std::string url_str(trim_ascii(raw));
+            std::string query;
+            size_t qpos = url_str.find('?');
+            if (qpos != std::string::npos) {
+                query = url_str.substr(qpos + 1);
+                url_str = url_str.substr(0, qpos);
+            }
+            auto info = std::make_shared<RdmaDaemonInfo>();
+            if (!parse_url(url_str, info->ctrl_ep)) return nullptr;
+            info->rdma_host = info->ctrl_ep.host;
+            // Parse optional query overrides: ?rdma_host=...&rdma_port=...&shm=...
+            size_t pos = 0;
+            while (pos < query.size()) {
+                size_t amp = query.find('&', pos);
+                std::string_view kv = (amp == std::string::npos) ? std::string_view(query).substr(pos)
+                                                                 : std::string_view(query).substr(pos, amp - pos);
+                size_t eq = kv.find('=');
+                if (eq != std::string_view::npos) {
+                    std::string_view k = kv.substr(0, eq);
+                    std::string_view v = kv.substr(eq + 1);
+                    if (k == "rdma_host" && !v.empty()) info->rdma_host = std::string(v);
+                    else if (k == "rdma_port" && !v.empty()) info->rdma_port = static_cast<uint16_t>(std::stoi(std::string(v)));
+                    else if (k == "shm" && !v.empty()) info->direct_shm_path = std::string(v);
+                }
+                if (amp == std::string::npos) break;
+                pos = amp + 1;
+            }
+            return info;
+        };
+
+        if (!rdma_daemon_urls.empty()) {
+            bool has_named = false;
+            for (const auto& s : rdma_daemon_urls) {
+                if (s.size() >= 3 && (s[0] == 'p' || s[0] == 'd' || s[0] == 'P' || s[0] == 'D') &&
+                    s.find('=') != std::string::npos) {
+                    has_named = true;
+                    break;
+                }
+            }
+            if (has_named) {
+                for (const auto& item : rdma_daemon_urls) {
+                    size_t eq = item.find('=');
+                    if (eq == std::string::npos || eq < 2) continue;
+                    char kind = item[0];
+                    size_t idx = std::strtoull(item.substr(1, eq - 1).c_str(), nullptr, 10);
+                    auto rd = make_rdma(item.substr(eq + 1));
+                    if (!rd) return false;
+                    if ((kind == 'p' || kind == 'P') && idx < prefill_backends_.size()) {
+                        prefill_backends_[idx]->rdma = std::move(rd);
+                    } else if ((kind == 'd' || kind == 'D') && idx < backends_.size()) {
+                        backends_[idx]->rdma = std::move(rd);
+                    }
+                }
+            } else {
+                const size_t n_p = prefill_backends_.size();
+                for (size_t i = 0; i < rdma_daemon_urls.size(); ++i) {
+                    auto rd = make_rdma(rdma_daemon_urls[i]);
+                    if (!rd) return false;
+                    if (i < n_p) {
+                        prefill_backends_[i]->rdma = std::move(rd);
+                    } else if (i - n_p < backends_.size()) {
+                        backends_[i - n_p]->rdma = std::move(rd);
+                    }
+                }
+            }
+        }
+
         if (cfg_.orchestrator_ep) {
             orchestrator_ = std::make_shared<Backend>();
             orchestrator_->name = "orchestrator";
@@ -981,6 +1327,7 @@ public:
             orchestrator_->max_pool = cfg_.pool_size;
         }
         reload_dream_state();
+        if (disagg_enabled()) start_disagg_pool();
         return true;
     }
 
@@ -1185,14 +1532,241 @@ public:
         return sv.find(" 200 ") != std::string_view::npos || sv.find(" 200\r") != std::string_view::npos;
     }
 
+    static bool probe_rdma_daemon(RdmaDaemonInfo& rd, int timeout_ms) {
+        SyncHttpResp resp = http_call_sync(rd.ctrl_ep, "GET", "/health", {}, "", timeout_ms);
+        std::lock_guard<std::mutex> lk(rd.mu);
+        rd.last_probe_s = unix_now_s();
+        if (resp.status == 200 && json_extract_bool(resp.body, "ok", false)) {
+            rd.healthy = true;
+            rd.discovered = true;
+            uint64_t rp = json_extract_u64(resp.body, "rdma_port", 0);
+            if (rp > 0 && rp <= 65535) rd.rdma_port = static_cast<uint16_t>(rp);
+            std::string dshm = json_extract_str(resp.body, "direct_shm_path");
+            if (!dshm.empty()) rd.direct_shm_path = dshm;
+            std::string sdir = json_extract_str(resp.body, "shm_dir");
+            if (!sdir.empty()) rd.shm_dir = sdir;
+            std::string tr = json_extract_str(resp.body, "transport");
+            if (!tr.empty()) rd.transport = tr;
+            return true;
+        }
+        rd.healthy = false;
+        return false;
+    }
+
     void check_health_all(int timeout_ms = 1500) {
         for (auto& b : backends_) {
             double ms = 0.0;
             bool ok = probe_health_once(*b, timeout_ms, ms);
-            std::lock_guard<std::mutex> lk(mu_);
-            b->healthy = ok;
-            b->last_health_ms = ms;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                b->healthy = ok;
+                b->last_health_ms = ms;
+            }
+            if (b->rdma) probe_rdma_daemon(*b->rdma, timeout_ms);
         }
+        for (auto& p : prefill_backends_) {
+            double ms = 0.0;
+            bool ok = probe_health_once(*p, timeout_ms, ms);
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                p->healthy = ok;
+                p->last_health_ms = ms;
+            }
+            if (p->rdma) probe_rdma_daemon(*p->rdma, timeout_ms);
+        }
+    }
+
+    bool disagg_enabled() const {
+        return !prefill_backends_.empty() && cfg_.disagg_threshold_chars > 0;
+    }
+
+    // Select least-loaded Prefill node P and least-loaded Decode node D for 1P3D handoff.
+    // Returns false (with D still selected if possible) when no healthy P is available.
+    std::pair<std::shared_ptr<Backend>, std::shared_ptr<Backend>> select_disagg_pair(const std::string& prefix_key) {
+        std::lock_guard<std::mutex> lk(mu_);
+        // Pick least-loaded healthy Prefill node (if none marked healthy, still try least-loaded so recovery works)
+        std::shared_ptr<Backend> best_p;
+        for (const auto& p : prefill_backends_) {
+            if (!p->healthy) continue;
+            if (!best_p || p->inflight < best_p->inflight ||
+                (p->inflight == best_p->inflight && p->total_requests < best_p->total_requests)) {
+                best_p = p;
+            }
+        }
+        // Pick least-loaded healthy Decode node (preferring one with RDMA daemon if configured)
+        std::shared_ptr<Backend> best_d;
+        for (const auto& d : backends_) {
+            if (!d->healthy) continue;
+            if (!best_d) { best_d = d; continue; }
+            const bool d_rd = (d->rdma != nullptr);
+            const bool b_rd = (best_d->rdma != nullptr);
+            if (d_rd && !b_rd) { best_d = d; continue; }
+            if (d_rd == b_rd && (d->inflight < best_d->inflight ||
+                                 (d->inflight == best_d->inflight && d->total_requests < best_d->total_requests))) {
+                best_d = d;
+            }
+        }
+        if (!best_d && !backends_.empty()) {
+            auto dig = blake2b_64(prefix_key.data(), prefix_key.size());
+            best_d = backends_[static_cast<size_t>(dig.be_value % backends_.size())];
+        }
+        if (best_d) {
+            best_d->inflight += 1;
+            best_d->total_requests += 1;
+        }
+        if (best_p) {
+            best_p->inflight += 1;
+            best_p->total_requests += 1;
+        }
+        return {best_p, best_d};
+    }
+
+    void submit_disagg(std::function<void()> fn) {
+        {
+            std::lock_guard<std::mutex> lk(disagg_q_mu_);
+            disagg_q_.push_back(std::move(fn));
+        }
+        disagg_q_cv_.notify_one();
+    }
+
+    DisaggHandoffOutcome run_disagg_handoff(const std::shared_ptr<Backend>& p,
+                                            const std::shared_ptr<Backend>& d,
+                                            const std::string& fwd_body,
+                                            uint64_t prefix_hash) {
+        DisaggHandoffOutcome res;
+        const auto t_p_start = Clock::now();
+        if (!p || !d || !p->rdma || !d->rdma) {
+            res.reason = (!p) ? "no_healthy_prefill" : "rdma_daemon_not_configured";
+            if (p) release_backend(p, false, 0.0);
+            stats_.disagg_fallbacks.fetch_add(1, std::memory_order_relaxed);
+            return res;
+        }
+
+        // Refresh RDMA daemon metadata on demand if not yet discovered or previously unhealthy
+        auto ensure_rdma = [&](RdmaDaemonInfo& rd) -> bool {
+            bool need = false;
+            {
+                std::lock_guard<std::mutex> lk(rd.mu);
+                need = !rd.discovered || !rd.healthy || (unix_now_s() - rd.last_probe_s >= 15);
+            }
+            if (need) return probe_rdma_daemon(rd, 1500);
+            std::lock_guard<std::mutex> lk(rd.mu);
+            return rd.healthy;
+        };
+        if (!ensure_rdma(*p->rdma) || !ensure_rdma(*d->rdma)) {
+            res.reason = "rdma_daemon_unhealthy";
+            release_backend(p, false, elapsed_ms(t_p_start));
+            stats_.disagg_fallbacks.fetch_add(1, std::memory_order_relaxed);
+            return res;
+        }
+
+        const uint64_t seq = disagg_seq_.fetch_add(1, std::memory_order_relaxed);
+        uint64_t sid = (prefix_hash & 0xFFFFFFFF00000000ULL) ^ (seq * 0x9e3779b97f4a7c15ULL);
+        if (sid == 0) sid = seq;
+        const std::string sid_hex = hex16_u64(sid);
+        res.sid_hex = sid_hex;
+        res.prefill_name = p->name;
+
+        std::string p_export_path, d_rdma_host, p_transport;
+        uint16_t d_rdma_port = 18520;
+        bool use_direct_shm = false;
+        {
+            std::lock_guard<std::mutex> lkp(p->rdma->mu);
+            std::lock_guard<std::mutex> lkd(d->rdma->mu);
+            p_transport = p->rdma->transport;
+            d_rdma_host = d->rdma->rdma_host;
+            d_rdma_port = d->rdma->rdma_port;
+            if (!p->rdma->direct_shm_path.empty() && !d->rdma->direct_shm_path.empty() && p_transport == "rdma") {
+                p_export_path = "shm://" + p->rdma->direct_shm_path;
+                use_direct_shm = true;
+            } else {
+                p_export_path = p->rdma->shm_dir + "/p_sess_" + sid_hex + ".qkv";
+                use_direct_shm = false;
+            }
+        }
+
+        // Step 2: Prefill + STATE_EXPORT on P (holding P->shm_mu across export + RDMA read)
+        std::unique_lock<std::mutex> p_shm_lk(p->shm_mu);
+        SyncHttpResp exp_resp = http_call_sync(
+            p->ep, "POST", "/v1/rdma/prefill_export",
+            {{"X-Basalt-Rdma-Path", p_export_path}, {"X-Basalt-Rdma-Session", sid_hex}},
+            fwd_body, cfg_.disagg_timeout_ms);
+        if (exp_resp.status != 200 || !json_extract_bool(exp_resp.body, "ok", false)) {
+            res.reason = "prefill_export_failed:" + (exp_resp.error.empty() ? std::to_string(exp_resp.status) : exp_resp.error);
+            p_shm_lk.unlock();
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (exp_resp.status == 0) p->healthy = false;
+            }
+            release_backend(p, false, elapsed_ms(t_p_start));
+            stats_.disagg_fallbacks.fetch_add(1, std::memory_order_relaxed);
+            return res;
+        }
+        res.prefill_ms = json_extract_double(exp_resp.body, "prefill_ms", 0.0);
+        res.export_ms = json_extract_double(exp_resp.body, "export_ms", 0.0);
+        std::string actual_p_path = json_extract_str(exp_resp.body, "path");
+        if (actual_p_path.empty()) actual_p_path = p_export_path;
+
+        // Step 3: Blast state P -> D via kv_rdma_daemon (hold D->shm_mu across RDMA push + D STATE_IMPORT)
+        const auto t_handoff0 = Clock::now();
+        std::unique_lock<std::mutex> d_shm_lk(d->shm_mu);
+        std::ostringstream push_body;
+        push_body << "{\"peer\":" << json_string(d_rdma_host)
+                  << ",\"port\":" << d_rdma_port
+                  << ",\"transport\":" << json_string(p_transport)
+                  << ",\"state_file\":" << json_string(actual_p_path)
+                  << ",\"session_id\":" << json_string(sid_hex)
+                  << ",\"direct_shm\":" << (use_direct_shm ? 1 : 0) << "}";
+        SyncHttpResp push_resp = http_call_sync(
+            p->rdma->ctrl_ep, "POST", "/v1/rdma/push", {}, push_body.str(), 60000);
+        // P's direct-SHM slab is now free for the next prefill export!
+        p_shm_lk.unlock();
+
+        if (push_resp.status != 200 || json_extract_str(push_resp.body, "checksum") != "PASS") {
+            res.reason = "rdma_push_failed:" + (push_resp.error.empty() ? std::to_string(push_resp.status) : push_resp.error);
+            d_shm_lk.unlock();
+            if (push_resp.status == 0) {
+                std::lock_guard<std::mutex> lk(p->rdma->mu);
+                p->rdma->healthy = false;
+            }
+            release_backend(p, false, elapsed_ms(t_p_start));
+            stats_.disagg_fallbacks.fetch_add(1, std::memory_order_relaxed);
+            return res;
+        }
+        const std::string actual_crc = json_extract_str(push_resp.body, "actual_crc64");
+        std::string d_shm_path = json_extract_str(push_resp.body, "shm_path");
+        if (d_shm_path.empty() && use_direct_shm) {
+            std::lock_guard<std::mutex> lkd(d->rdma->mu);
+            d_shm_path = "shm://" + d->rdma->direct_shm_path;
+        }
+        res.rdma_ms = json_extract_double(push_resp.body, "wall_ms",
+                                          json_extract_double(push_resp.body, "latency_ms", 0.0));
+
+        // Step 4: Trigger shm:// STATE_IMPORT on D
+        std::ostringstream imp_body;
+        imp_body << "{\"shm_path\":" << json_string(d_shm_path)
+                 << ",\"session_id\":" << json_string(sid_hex)
+                 << ",\"verified_crc64\":" << json_string(actual_crc) << "}";
+        SyncHttpResp imp_resp = http_call_sync(d->ep, "POST", "/v1/rdma/import", {}, imp_body.str(), 60000);
+        d_shm_lk.unlock();
+
+        if (imp_resp.status != 200 || !json_extract_bool(imp_resp.body, "ok", false)) {
+            res.reason = "state_import_failed:" + (imp_resp.error.empty() ? std::to_string(imp_resp.status) : imp_resp.error);
+            release_backend(p, false, elapsed_ms(t_p_start));
+            stats_.disagg_fallbacks.fetch_add(1, std::memory_order_relaxed);
+            return res;
+        }
+        res.import_ms = json_extract_double(imp_resp.body, "ms", 0.0);
+        res.handoff_ms = res.export_ms + elapsed_ms(t_handoff0);
+        res.ok = true;
+        res.reason = "1p3d_ok";
+
+        release_backend(p, true, elapsed_ms(t_p_start));
+        stats_.disagg_requests.fetch_add(1, std::memory_order_relaxed);
+        stats_.disagg_handoff_us_total.fetch_add(
+            static_cast<uint64_t>(std::max(0.0, res.handoff_ms * 1000.0)), std::memory_order_relaxed);
+        stats_.disagg_handoff_count.fetch_add(1, std::memory_order_relaxed);
+        return res;
     }
 
     std::string build_models_json() const {
@@ -1255,32 +1829,95 @@ public:
             << ",\"anthropic_requests\":" << stats_.anthropic_requests.load(std::memory_order_relaxed)
             << ",\"orchestrated_requests\":" << stats_.orchestrated_requests.load(std::memory_order_relaxed)
             << ",\"neural_loop_requests\":" << stats_.neural_loop_requests.load(std::memory_order_relaxed)
+            << ",\"disagg_requests\":" << stats_.disagg_requests.load(std::memory_order_relaxed)
+            << ",\"disagg_fallbacks\":" << stats_.disagg_fallbacks.load(std::memory_order_relaxed)
+            << ",\"disagg_avg_handoff_ms\":";
+        const uint64_t hc = stats_.disagg_handoff_count.load(std::memory_order_relaxed);
+        const double avg_hms = (hc > 0)
+                                   ? (static_cast<double>(stats_.disagg_handoff_us_total.load(std::memory_order_relaxed)) /
+                                      (1000.0 * static_cast<double>(hc)))
+                                   : 0.0;
+        oss << avg_hms
             << ",\"dream_reloads\":" << stats_.dream_reloads.load(std::memory_order_relaxed)
             << ",\"pool_hits\":" << stats_.pool_hits.load(std::memory_order_relaxed)
             << ",\"pool_misses\":" << stats_.pool_misses.load(std::memory_order_relaxed)
             << ",\"pool_retries\":" << stats_.pool_retries.load(std::memory_order_relaxed)
             << ",\"started_at\":" << stats_.started_at
             << "},\"prefix_pins\":" << prefix_pins_.size()
-            << "}";
+            << ",\"disagg\":{\"enabled\":" << (disagg_enabled() ? "true" : "false")
+            << ",\"threshold_chars\":" << cfg_.disagg_threshold_chars
+            << ",\"prefill_backends\":[";
+        for (size_t i = 0; i < prefill_backends_.size(); ++i) {
+            const auto& p = prefill_backends_[i];
+            if (i > 0) oss << ',';
+            oss << "{\"name\":" << json_string(p->name)
+                << ",\"url\":" << json_string(p->ep.raw_url)
+                << ",\"healthy\":" << (p->healthy ? "true" : "false")
+                << ",\"inflight\":" << p->inflight
+                << ",\"total_requests\":" << p->total_requests
+                << ",\"rdma_ready\":" << ((p->rdma && p->rdma->healthy) ? "true" : "false")
+                << "}";
+        }
+        oss << "]}}";
         return oss.str();
     }
 
     const RouterConfig& cfg() const { return cfg_; }
     RouterStats& stats() { return stats_; }
     size_t backend_count() const { return backends_.size(); }
+    size_t prefill_backend_count() const { return prefill_backends_.size(); }
     bool has_t2() const { return !loop_t2_.empty(); }
     bool has_t3() const { return !loop_t3_.empty(); }
     bool has_orchestrator() const { return orchestrator_ != nullptr; }
 
+    void stop_disagg_pool() {
+        {
+            std::lock_guard<std::mutex> lk(disagg_q_mu_);
+            disagg_stop_ = true;
+        }
+        disagg_q_cv_.notify_all();
+        for (auto& th : disagg_threads_) {
+            if (th.joinable()) th.join();
+        }
+        disagg_threads_.clear();
+    }
+
 private:
+    void start_disagg_pool() {
+        const int n = std::max(1, cfg_.disagg_workers);
+        disagg_threads_.reserve(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) {
+            disagg_threads_.emplace_back([this]() {
+                while (true) {
+                    std::function<void()> fn;
+                    {
+                        std::unique_lock<std::mutex> lk(disagg_q_mu_);
+                        disagg_q_cv_.wait(lk, [&]() { return disagg_stop_ || !disagg_q_.empty(); });
+                        if (disagg_stop_ && disagg_q_.empty()) return;
+                        fn = std::move(disagg_q_.front());
+                        disagg_q_.pop_front();
+                    }
+                    if (fn) fn();
+                }
+            });
+        }
+    }
+
     RouterConfig cfg_;
     RouterStats stats_;
     mutable std::mutex mu_;
     std::vector<std::shared_ptr<Backend>> backends_;
+    std::vector<std::shared_ptr<Backend>> prefill_backends_;
     std::vector<std::shared_ptr<Backend>> loop_t2_;
     std::vector<std::shared_ptr<Backend>> loop_t3_;
     std::shared_ptr<Backend> orchestrator_;
     std::unordered_map<std::string, size_t> prefix_pins_;
+    std::atomic<uint64_t> disagg_seq_{1};
+    std::mutex disagg_q_mu_;
+    std::condition_variable disagg_q_cv_;
+    std::deque<std::function<void()>> disagg_q_;
+    std::vector<std::thread> disagg_threads_;
+    bool disagg_stop_ = false;
 };
 
 // ============================================================================
@@ -1407,6 +2044,7 @@ private:
 enum class SessState {
     CliReadHdr,
     CliReadBody,
+    DisaggPending,
     UpConnect,
     UpSendReq,
     UpReadHdr,
@@ -1484,6 +2122,13 @@ struct Session {
     ChunkedTracker up_chunked;
     bool up_paused = false;
 
+    // 1P3D Disaggregated handoff state (populated only when --prefill-backends is enabled)
+    std::string disagg_fwd_body;
+    std::string disagg_status;       // "", "1p3d", or "fallback"
+    std::string disagg_prefill_name;
+    std::string disagg_session_hex;
+    double disagg_handoff_ms = 0.0;
+
     void reset_for_next_request() {
         cli_hdr_end = 0;
         method.clear();
@@ -1512,6 +2157,11 @@ struct Session {
         wrap_cli_chunked = false;
         up_chunked.reset();
         up_paused = false;
+        disagg_fwd_body.clear();
+        disagg_status.clear();
+        disagg_prefill_name.clear();
+        disagg_session_hex.clear();
+        disagg_handoff_ms = 0.0;
         state = SessState::CliReadHdr;
     }
 };
@@ -1592,6 +2242,21 @@ public:
     }
 
     void stop() {
+        uint64_t one = 1;
+        ssize_t ignored = write(wake_fd_, &one, sizeof(one));
+        (void)ignored;
+    }
+
+    struct DisaggCompletion {
+        std::shared_ptr<Session> sess;
+        DisaggHandoffOutcome outcome;
+    };
+
+    void enqueue_disagg_completion(std::shared_ptr<Session> s, DisaggHandoffOutcome outcome) {
+        {
+            std::lock_guard<std::mutex> lk(q_mu_);
+            pending_disagg_.push_back({std::move(s), std::move(outcome)});
+        }
         uint64_t one = 1;
         ssize_t ignored = write(wake_fd_, &one, sizeof(one));
         (void)ignored;
@@ -1790,6 +2455,45 @@ private:
         send_error_json(s, 502, "Bad Gateway", "upstream error: " + std::string(detail), bname);
     }
 
+    void build_and_start_upstream(const std::shared_ptr<Session>& s, const std::string& fwd_body,
+                                  bool needs_orchestrator, const std::string& rdma_session_hex) {
+        std::string up_path = s->backend->ep.base_path + s->req_path;
+        std::ostringstream req;
+        req << "POST " << up_path << " HTTP/1.1\r\n"
+            << "Host: " << s->backend->ep.host << ":" << s->backend->ep.port << "\r\n"
+            << "Content-Type: application/json\r\n"
+            << "Content-Length: " << fwd_body.size() << "\r\n"
+            << "Connection: keep-alive\r\n";
+        if (!rdma_session_hex.empty()) {
+            req << "X-Basalt-Rdma-Session: " << rdma_session_hex << "\r\n";
+        }
+        if (s->req_path == "/v1/messages") {
+            for (const char* hk : {"anthropic-version", "anthropic-beta", "x-api-key"}) {
+                auto it = s->cli_headers.find(hk);
+                if (it != s->cli_headers.end() && !it->second.empty()) {
+                    req << hk << ": " << it->second << "\r\n";
+                }
+            }
+        }
+        if (needs_orchestrator && router_.has_orchestrator()) {
+            for (const char* hk : {"x-qwen4-loop-depth", "x-qwen4-best-of-n", "x-qwen4-neural-loop"}) {
+                auto it = s->cli_headers.find(hk);
+                if (it != s->cli_headers.end() && !it->second.empty()) {
+                    req << hk << ": " << it->second << "\r\n";
+                }
+            }
+        }
+        req << "\r\n";
+        s->up_req_buf = req.str();
+        s->up_req_buf.append(fwd_body);
+
+        if (!start_upstream_attempt(s, true)) {
+            std::string bname = s->backend ? s->backend->name : "";
+            release_upstream(s, false, true);
+            send_error_json(s, 502, "Bad Gateway", "upstream connection refused", bname);
+        }
+    }
+
     void dispatch_request(const std::shared_ptr<Session>& s) {
         if (s->method == "GET") {
             if (s->req_path == "/health") {
@@ -1909,6 +2613,32 @@ private:
             s->backend = router_.acquire_orchestrator();
             router_.stats().orchestrated_requests.fetch_add(1, std::memory_order_relaxed);
             fwd_body.assign(body_sv);
+        } else if (router_.disagg_enabled() &&
+                   s->req_path == "/v1/chat/completions" &&
+                   neural_tier == 0 &&
+                   !parsed.has_multimodal &&
+                   parsed.prompt_chars >= router_.cfg().disagg_threshold_chars) {
+            router_.stats().d1_requests.fetch_add(1, std::memory_order_relaxed);
+            fwd_body = rewrite_backend_body(body_sv, parsed, router_.cfg().backend_model);
+            auto [p_backend, d_backend] = router_.select_disagg_pair(parsed.prefix_key);
+            s->backend = d_backend;
+            if (!p_backend || !d_backend || !p_backend->rdma || !d_backend->rdma) {
+                if (p_backend) router_.release_backend(p_backend, false, 0.0);
+                router_.stats().disagg_fallbacks.fetch_add(1, std::memory_order_relaxed);
+                s->disagg_status = "fallback";
+                if (!s->backend) s->backend = router_.select_backend(parsed.prefix_key, 0);
+                build_and_start_upstream(s, fwd_body, false, "");
+                return;
+            }
+            const uint64_t phash = blake2b_64(parsed.prefix_key.data(), parsed.prefix_key.size()).be_value;
+            s->state = SessState::DisaggPending;
+            s->disagg_fwd_body = std::move(fwd_body);
+            std::string body_copy = s->disagg_fwd_body;
+            router_.submit_disagg([this, s, p_backend, d_backend, body_copy = std::move(body_copy), phash]() {
+                DisaggHandoffOutcome out = router_.run_disagg_handoff(p_backend, d_backend, body_copy, phash);
+                enqueue_disagg_completion(s, std::move(out));
+            });
+            return;
         } else {
             int tier = 0;
             if (neural_tier == 3 && router_.has_t3()) {
@@ -1927,39 +2657,7 @@ private:
             fwd_body = rewrite_backend_body(body_sv, parsed, router_.cfg().backend_model);
         }
 
-        // Build upstream HTTP/1.1 request
-        std::string up_path = s->backend->ep.base_path + s->req_path;
-        std::ostringstream req;
-        req << "POST " << up_path << " HTTP/1.1\r\n"
-            << "Host: " << s->backend->ep.host << ":" << s->backend->ep.port << "\r\n"
-            << "Content-Type: application/json\r\n"
-            << "Content-Length: " << fwd_body.size() << "\r\n"
-            << "Connection: keep-alive\r\n";
-        if (s->req_path == "/v1/messages") {
-            for (const char* hk : {"anthropic-version", "anthropic-beta", "x-api-key"}) {
-                auto it = s->cli_headers.find(hk);
-                if (it != s->cli_headers.end() && !it->second.empty()) {
-                    req << hk << ": " << it->second << "\r\n";
-                }
-            }
-        }
-        if (needs_orchestrator && router_.has_orchestrator()) {
-            for (const char* hk : {"x-qwen4-loop-depth", "x-qwen4-best-of-n", "x-qwen4-neural-loop"}) {
-                auto it = s->cli_headers.find(hk);
-                if (it != s->cli_headers.end() && !it->second.empty()) {
-                    req << hk << ": " << it->second << "\r\n";
-                }
-            }
-        }
-        req << "\r\n";
-        s->up_req_buf = req.str();
-        s->up_req_buf.append(fwd_body);
-
-        if (!start_upstream_attempt(s, true)) {
-            std::string bname = s->backend ? s->backend->name : "";
-            release_upstream(s, false, true);
-            send_error_json(s, 502, "Bad Gateway", "upstream connection refused", bname);
-        }
+        build_and_start_upstream(s, fwd_body, needs_orchestrator, "");
     }
 
     void process_client_input(const std::shared_ptr<Session>& s) {
@@ -2246,6 +2944,20 @@ private:
         if (s->backend) {
             cli_hdr << "X-Qwen4-Backend: " << s->backend->name << "\r\n";
         }
+        if (!s->disagg_status.empty()) {
+            cli_hdr << "X-Qwen4-Disagg: " << s->disagg_status << "\r\n";
+            if (!s->disagg_prefill_name.empty()) {
+                cli_hdr << "X-Qwen4-Prefill-Backend: " << s->disagg_prefill_name << "\r\n";
+            }
+            if (!s->disagg_session_hex.empty()) {
+                cli_hdr << "X-Qwen4-Rdma-Session: " << s->disagg_session_hex << "\r\n";
+            }
+            if (s->disagg_status == "1p3d") {
+                char hbuf[32];
+                std::snprintf(hbuf, sizeof(hbuf), "%.2f", s->disagg_handoff_ms);
+                cli_hdr << "X-Qwen4-Handoff-Ms: " << hbuf << "\r\n";
+            }
+        }
         if (is_sse) {
             cli_hdr << "Cache-Control: no-cache\r\n"
                     << "X-Accel-Buffering: no\r\n";
@@ -2384,9 +3096,11 @@ private:
         while (read(wake_fd_, &val, sizeof(val)) > 0) {}
 
         std::vector<int> fds;
+        std::vector<DisaggCompletion> disagg_done;
         {
             std::lock_guard<std::mutex> lk(q_mu_);
             fds.swap(pending_fds_);
+            disagg_done.swap(pending_disagg_);
         }
         for (int fd : fds) {
             set_nonblocking(fd);
@@ -2397,6 +3111,22 @@ private:
             sessions_[fd] = s;
             fd_map_[fd] = s;
             epoll_set(fd, s->cli_events, EPOLLIN | EPOLLRDHUP, true);
+        }
+        for (auto& item : disagg_done) {
+            auto& s = item.sess;
+            if (!s || s->state != SessState::DisaggPending) continue;
+            std::string body = std::move(s->disagg_fwd_body);
+            s->disagg_fwd_body.clear();
+            if (item.outcome.ok) {
+                s->disagg_status = "1p3d";
+                s->disagg_prefill_name = item.outcome.prefill_name;
+                s->disagg_session_hex = item.outcome.sid_hex;
+                s->disagg_handoff_ms = item.outcome.handoff_ms;
+                build_and_start_upstream(s, body, false, item.outcome.sid_hex);
+            } else {
+                s->disagg_status = "fallback";
+                build_and_start_upstream(s, body, false, "");
+            }
         }
     }
 
@@ -2434,6 +3164,7 @@ private:
     int wake_fd_ = -1;
     std::mutex q_mu_;
     std::vector<int> pending_fds_;
+    std::vector<DisaggCompletion> pending_disagg_;
     std::unordered_map<int, std::shared_ptr<Session>> sessions_;
     std::unordered_map<int, std::shared_ptr<Session>> fd_map_;
     std::thread thread_;
@@ -2507,7 +3238,11 @@ void print_usage(const char* prog) {
               << "  --loop-t3-backends URL,...   Optional co-resident T=3 neural loop backends\n"
               << "  --fallback-py-url URL        Optional Python orchestrator URL for -loop/-max/-best3/-auto\n"
               << "  --orchestrator-url URL       Alias for --fallback-py-url\n"
-              << "  --dream-state-dir DIR        Optional Dreaming Tier 1/2 state directory\n";
+              << "  --dream-state-dir DIR        Optional Dreaming Tier 1/2 state directory\n"
+              << "  --prefill-backends URL,...   Opt-in 1P3D dedicated Basalt Prefill node(s)\n"
+              << "  --decode-backends URL,...    Opt-in 1P3D dedicated Basalt Decode node(s) (defaults to --backends)\n"
+              << "  --rdma-daemons URL,...       kv_rdma_daemon HTTP control URLs for P then D (or p0=URL,d0=URL)\n"
+              << "  --disagg-threshold-chars N   Prompt char threshold for 1P->3D RDMA disagg (default: 24000, 0=off)\n";
 }
 
 }  // namespace
@@ -2527,6 +3262,9 @@ int main(int argc, char** argv) {
     }
 
     std::string backends_arg;
+    std::string prefill_arg;
+    std::string decode_arg;
+    std::string rdma_daemons_arg;
     std::string t2_arg;
     std::string t3_arg;
     std::string orch_arg;
@@ -2552,7 +3290,14 @@ int main(int argc, char** argv) {
         else if (a == "--loop-t3-backends") t3_arg = need_val("--loop-t3-backends");
         else if (a == "--fallback-py-url" || a == "--orchestrator-url") orch_arg = need_val("--fallback-py-url");
         else if (a == "--dream-state-dir") cfg.dream_state_dir = need_val("--dream-state-dir");
-        else if (a == "--trace-dir") { (void)need_val("--trace-dir"); }  // CLI compatibility
+        else if (a == "--prefill-backends") prefill_arg = need_val("--prefill-backends");
+        else if (a == "--decode-backends") decode_arg = need_val("--decode-backends");
+        else if (a == "--rdma-daemons") rdma_daemons_arg = need_val("--rdma-daemons");
+        else if (a == "--disagg-threshold-chars") {
+            cfg.disagg_threshold_chars = static_cast<size_t>(std::strtoull(need_val("--disagg-threshold-chars").c_str(), nullptr, 10));
+        } else if (a == "--prefill-threshold-tokens") {
+            cfg.disagg_threshold_chars = static_cast<size_t>(std::strtoull(need_val("--prefill-threshold-tokens").c_str(), nullptr, 10)) * 4ULL;
+        } else if (a == "--trace-dir") { (void)need_val("--trace-dir"); }  // CLI compatibility
         else if (a == "-h" || a == "--help") {
             print_usage(argv[0]);
             return 0;
@@ -2563,7 +3308,9 @@ int main(int argc, char** argv) {
         }
     }
 
-    auto backends = split_csv(backends_arg);
+    auto backends = split_csv(!decode_arg.empty() ? decode_arg : backends_arg);
+    auto prefill_backends = split_csv(prefill_arg);
+    auto rdma_daemons = split_csv(rdma_daemons_arg);
     if (backends.empty()) {
         print_usage(argv[0]);
         return 2;
@@ -2583,7 +3330,7 @@ int main(int argc, char** argv) {
     }
 
     RouterCore router(cfg);
-    if (!router.init(backends, split_csv(t2_arg), split_csv(t3_arg))) {
+    if (!router.init(backends, split_csv(t2_arg), split_csv(t3_arg), prefill_backends, rdma_daemons)) {
         std::cerr << "Failed to initialize backends\n";
         return 1;
     }
@@ -2608,7 +3355,12 @@ int main(int argc, char** argv) {
               << " -> " << backends.size() << " backend(s)"
               << " [workers=" << cfg.workers
               << ", max_per_backend=" << cfg.max_per_backend
-              << ", pool=" << cfg.pool_size << "/backend]" << std::endl;
+              << ", pool=" << cfg.pool_size << "/backend";
+    if (router.disagg_enabled()) {
+        std::cout << ", 1P3D=" << prefill_backends.size() << "P" << backends.size()
+                  << "D(threshold=" << cfg.disagg_threshold_chars << "c)";
+    }
+    std::cout << "]" << std::endl;
 
     int accept_ep = epoll_create1(EPOLL_CLOEXEC);
     epoll_event aev{};
@@ -2643,6 +3395,7 @@ int main(int argc, char** argv) {
 
     close(accept_ep);
     close(listen_fd);
+    router.stop_disagg_pool();
     for (auto& w : workers) w->stop();
     workers.clear();
     return 0;

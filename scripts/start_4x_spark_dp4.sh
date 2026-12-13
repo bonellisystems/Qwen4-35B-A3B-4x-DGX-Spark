@@ -27,7 +27,7 @@ if [ -z "${MODEL_PACK:-}" ]; then
 fi
 MAX_CONTEXT="${MAX_CONTEXT:-1048576}"
 MAX_RUNNING="${MAX_RUNNING:-112}"
-MAX_PER_BACKEND="${MAX_PER_BACKEND:-96}"
+MAX_PER_BACKEND="${MAX_PER_BACKEND:-112}"
 SPLIT_PE_PIN="${SPLIT_PE_PIN:-1}"
 ANSWER_ROOM="${ANSWER_ROOM:-4096}"
 REASONING_BUDGET_TOKENS="${REASONING_BUDGET_TOKENS:-65536}"
@@ -96,12 +96,17 @@ if [ "$ROUTER_ENGINE" = "cpp" ]; then
     --trace-dir "$HOME/qwen4/state/traces" \
     --dream-state-dir "$HOME/qwen4/state" \
     > "$HOME/qwen4/logs/router_sidecar.log" 2>&1 < /dev/null
+  DISAGG_ARGS=()
+  if [ -n "${DISAGG_PREFILL_BACKENDS:-}" ]; then
+    DISAGG_ARGS+=(--prefill-backends "$DISAGG_PREFILL_BACKENDS" --decode-backends "${DISAGG_DECODE_BACKENDS:-$JOINED}" --rdma-daemons "${DISAGG_RDMA_DAEMONS:-}" --disagg-threshold-chars "${DISAGG_THRESHOLD_CHARS:-24000}")
+  fi
   QWEN4_BACKEND_MODEL="$BACKEND_MODEL" setsid -f "$CPP_BIN" \
     --host "$ROUTER_HOST" --port "$ROUTER_PORT" \
     --backends "$JOINED" \
     --fallback-py-url "http://127.0.0.1:${ROUTER_SIDECAR_PORT}" \
     --max-per-backend "$MAX_PER_BACKEND" --pool-size 512 --workers 8 \
     --dream-state-dir "$HOME/qwen4/state" \
+    "${DISAGG_ARGS[@]}" \
     > "$HOME/qwen4/logs/router.log" 2>&1 < /dev/null
   sleep 0.5
   if [ "$SPLIT_PE_PIN" = "1" ] && command -v taskset >/dev/null 2>&1 && [ "$(nproc)" -eq 20 ]; then

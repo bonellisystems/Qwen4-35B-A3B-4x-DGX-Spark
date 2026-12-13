@@ -85,6 +85,56 @@ void test_streaming_xxh64_chunk_invariance() {
     assert(xxh64_bytes(data.data(), data.size(), 0x517cc1b727220a95ULL) != oneshot);
 }
 
+void test_parallel_merkle_xxh64_invariance_and_tamper() {
+    using namespace qwen4_rdma;
+    // Empty buffer parity
+    ParallelXxh64Stream empty_st(kPayloadHashSeed);
+    assert(xxh64_parallel_bytes(nullptr, 0, kPayloadHashSeed) == empty_st.digest());
+
+    // Multi-block buffer spanning > 3 x 4 MiB blocks + odd tail
+    const size_t n = 3ULL * kParallelXxhBlockBytes + 123457ULL;
+    std::vector<uint8_t> buf(n);
+    for (size_t i = 0; i < n; ++i) {
+        buf[i] = static_cast<uint8_t>((i * 251u + (i >> 12) * 19u + (i >> 22) * 37u + 7u) & 0xFFu);
+    }
+
+    const uint64_t par_ref = xxh64_parallel_bytes(buf.data(), buf.size(), kPayloadHashSeed);
+    assert(compute_payload_xxh64(buf.data(), buf.size(), kFlagParallelXxh64, kPayloadHashSeed) == par_ref);
+    assert(compute_payload_xxh64(buf.data(), buf.size(), 0u, kPayloadHashSeed) ==
+           xxh64_bytes(buf.data(), buf.size(), kPayloadHashSeed));
+
+    // Verify 1-thread vs 8-thread pool produce bit-identical digest
+    ParallelHashPool pool1(1), pool8(8);
+    assert(pool1.hash_all(buf.data(), buf.size(), kPayloadHashSeed) == par_ref);
+    assert(pool8.hash_all(buf.data(), buf.size(), kPayloadHashSeed) == par_ref);
+
+    // Streaming ParallelXxh64Stream across arbitrary chunk sizes must match bit-for-bit
+    const size_t chunks[] = {97, 65536, kParallelXxhBlockBytes - 13, kParallelXxhBlockBytes,
+                             kParallelXxhBlockBytes + 17, 10ULL * 1024ULL * 1024ULL};
+    for (size_t cs : chunks) {
+        ParallelXxh64Stream st(kPayloadHashSeed);
+        for (size_t off = 0; off < buf.size(); off += cs) {
+            st.update(buf.data() + off, std::min(cs, buf.size() - off));
+        }
+        assert(st.digest() == par_ref);
+    }
+
+    // 1-bit tamper rejection across first byte, middle block, and final tail byte
+    for (size_t pos : {size_t(0), kParallelXxhBlockBytes + 777, n - 1}) {
+        buf[pos] ^= 0x01u;
+        assert(xxh64_parallel_bytes(buf.data(), buf.size(), kPayloadHashSeed) != par_ref);
+        buf[pos] ^= 0x01u;
+        assert(xxh64_parallel_bytes(buf.data(), buf.size(), kPayloadHashSeed) == par_ref);
+    }
+
+    // Block-order swap sensitivity: swapping block 0 and block 1 MUST change digest
+    std::vector<uint8_t> swapped = buf;
+    for (size_t i = 0; i < kParallelXxhBlockBytes; ++i) {
+        std::swap(swapped[i], swapped[kParallelXxhBlockBytes + i]);
+    }
+    assert(xxh64_parallel_bytes(swapped.data(), swapped.size(), kPayloadHashSeed) != par_ref);
+}
+
 void test_header_validation_and_tamper_rejection() {
     using namespace qwen4_rdma;
     SessionStateLayout lay{};
@@ -173,6 +223,7 @@ void test_router_1p3d_policy() {
 int main() {
     test_exact_qwen4_layout();
     test_streaming_xxh64_chunk_invariance();
+    test_parallel_merkle_xxh64_invariance_and_tamper();
     test_header_validation_and_tamper_rejection();
     test_router_1p3d_policy();
     std::cout << "test_1p3d_policy: ALL PASS\n";

@@ -185,20 +185,28 @@ int connect_tcp(const std::string& host, uint16_t port) {
     return fd;
 }
 
-int listen_tcp(uint16_t port, bool loopback_only) {
+int listen_tcp_bind(const std::string& bind_ip, uint16_t port) {
     int lfd = socket(AF_INET, SOCK_STREAM, 0);
     if (lfd < 0) return -1;
     int one = 1;
     setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = loopback_only ? htonl(INADDR_LOOPBACK) : INADDR_ANY;
+    if (bind_ip.empty() || bind_ip == "0.0.0.0" || bind_ip == "*") {
+        addr.sin_addr.s_addr = INADDR_ANY;
+    } else if (inet_pton(AF_INET, bind_ip.c_str(), &addr.sin_addr) != 1) {
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    }
     addr.sin_port = htons(port);
-    if (bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 || listen(lfd, 32) != 0) {
+    if (bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 || listen(lfd, 64) != 0) {
         close(lfd);
         return -1;
     }
     return lfd;
+}
+
+int listen_tcp(uint16_t port, bool loopback_only) {
+    return listen_tcp_bind(loopback_only ? "127.0.0.1" : "0.0.0.0", port);
 }
 
 inline uint64_t splitmix64(uint64_t& x) {
@@ -442,7 +450,36 @@ struct WireDirectPushCmd {
     qwen4_rdma::KvStateHeader state_hdr;
     uint32_t verify_checksum;
     uint32_t seq_id;
+    uint32_t num_waves;
+    uint32_t pad;
 };
+
+inline uint32_t choose_direct_waves(const qwen4_rdma::KvStateHeader& hdr, bool verify) {
+    if (!verify || (hdr.flags & qwen4_rdma::kFlagParallelXxh64) == 0) return 1u;
+    const size_t n_blocks = qwen4_rdma::parallel_xxh64_block_count(static_cast<size_t>(hdr.total_payload_bytes));
+    if (n_blocks < 32) return 1u;
+    if (const char* env = std::getenv("QWEN4_RDMA_WAVES"); env && *env) {
+        int v = std::atoi(env);
+        if (v >= 1 && v <= 16) return static_cast<uint32_t>(std::min<size_t>(static_cast<size_t>(v), n_blocks));
+    }
+    if (n_blocks < 128) return 4u;   // 16K (~370 MiB, 96 blks) -> 4 waves (~93 MiB/wave)
+    if (n_blocks < 320) return 6u;   // 32K (~743 MiB, 186 blks) -> 6 waves (~124 MiB/wave)
+    return 8u;                       // 64K / 128K -> 8 waves
+}
+
+inline void direct_wave_bounds(uint32_t w, uint32_t num_waves, uint64_t total_payload_bytes,
+                               size_t& out_blk_lo, size_t& out_blk_hi,
+                               uint64_t& out_file_lo, uint64_t& out_file_hi) {
+    const uint64_t hdr_sz = sizeof(qwen4_rdma::KvStateHeader);
+    const size_t n_blocks = qwen4_rdma::parallel_xxh64_block_count(static_cast<size_t>(total_payload_bytes));
+    out_blk_lo = (n_blocks * w) / num_waves;
+    out_blk_hi = (n_blocks * (w + 1)) / num_waves;
+    out_file_lo = (w == 0) ? 0ULL : (hdr_sz + static_cast<uint64_t>(out_blk_lo) * qwen4_rdma::kParallelXxhBlockBytes);
+    out_file_hi = (w + 1 == num_waves)
+                      ? (hdr_sz + total_payload_bytes)
+                      : std::min<uint64_t>(hdr_sz + total_payload_bytes,
+                                           hdr_sz + static_cast<uint64_t>(out_blk_hi) * qwen4_rdma::kParallelXxhBlockBytes);
+}
 
 struct WireHcaInfo {
     char dev_name[32];
@@ -910,6 +947,7 @@ struct DaemonState {
     std::vector<DiscoveredHca> hcas;
     uint16_t rdma_port = 18520;
     uint16_t ctrl_port = 18521;
+    std::string ctrl_bind = "127.0.0.1";
     uint64_t default_slab_mib = 256;
     DirectShmFabric direct_shm;
 
@@ -1029,7 +1067,8 @@ bool execute_push(const PushOptions& opt, std::string& json_out, std::string& er
             sid = static_cast<uint64_t>(std::chrono::high_resolution_clock::now().time_since_epoch().count());
         }
         uint64_t prefix_hash = qwen4_rdma::xxh64_bytes(&sid, sizeof(sid), opt.ctx_tokens);
-        uint32_t extra_flags = opt.bench_wrap ? qwen4_rdma::kFlagBenchmarkWrap : 0u;
+        uint32_t extra_flags = qwen4_rdma::kFlagParallelXxh64 |
+                               (opt.bench_wrap ? qwen4_rdma::kFlagBenchmarkWrap : 0u);
         qwen4_rdma::fill_header_from_layout(hdr, lay, sid, opt.slot_id, opt.last_token,
                                             opt.model_sha, prefix_hash, 0ULL, extra_flags);
     }
@@ -1064,9 +1103,9 @@ bool execute_push(const PushOptions& opt, std::string& json_out, std::string& er
         const size_t buf_sz = static_cast<size_t>(std::min<uint64_t>(total_bytes, 64ULL * 1024ULL * 1024ULL));
         std::vector<uint8_t> chunk(std::max<size_t>(buf_sz, 4096));
 
-        // Compute exact expected payload_xxh64 if synthetic (canonical streaming XXH64)
+        // Compute exact expected payload_xxh64 if synthetic (parallel 4 MiB block-Merkle XXH64)
         if (!from_file) {
-            qwen4_rdma::Xxh64Stream hasher(0x517cc1b727220a95ULL);
+            qwen4_rdma::ParallelXxh64Stream hasher(qwen4_rdma::kPayloadHashSeed);
             uint64_t sent = 0;
             uint64_t widx = 0;
             while (sent < total_bytes) {
@@ -1206,10 +1245,10 @@ bool execute_push(const PushOptions& opt, std::string& json_out, std::string& er
         links.push_back(std::move(lk));
     }
 
-    // Prepare payload & expected checksum (canonical streaming XXH64)
+    // Prepare payload & expected checksum (parallel 4 MiB block-Merkle XXH64)
     uint64_t expected_crc64 = hdr.payload_xxh64;
     if (!from_file) {
-        qwen4_rdma::Xxh64Stream hasher(0x517cc1b727220a95ULL);
+        qwen4_rdma::ParallelXxh64Stream hasher(qwen4_rdma::kPayloadHashSeed);
         if (opt.bench_wrap) {
             // Pre-fill each link slab once with deterministic KV+GDN state pattern
             for (uint32_t l = 0; l < num_links; ++l) {
@@ -1537,91 +1576,160 @@ bool execute_push(const PushOptions& opt, std::string& json_out, std::string& er
 
 // ============================================================================
 // Zero-Copy Persistent Dual-PF Direct-SHM RDMA Push (0 MR reg, 0 QP setup, 0 file copy!)
+// Supports multi-wave pipelining: wave w completes with 0-byte RDMA_WRITE_WITH_IMM so
+// the receiver's parallel XXH64 thread pool verifies wave w in the shadow of wave w+1!
 // ============================================================================
 bool blast_direct_rdma(const std::vector<std::unique_ptr<DirectQpGroup>>& links,
-                       uint8_t* base_ptr, uint64_t total_bytes, uint64_t chunk_bytes,
+                       uint8_t* base_ptr, uint64_t total_payload_bytes, uint64_t chunk_bytes,
                        uint32_t qps_per_link, uint32_t max_inflight, uint32_t imm_tag,
-                       double& out_rdma_s) {
+                       uint32_t num_waves, double& out_rdma_s) {
     const uint32_t num_links = static_cast<uint32_t>(links.size());
-    std::vector<uint64_t> link_off(num_links, 0);
-    std::vector<uint64_t> link_len(num_links, 0);
-    // Split total_bytes evenly across Socket-Direct PFs on 4 KiB page boundaries
-    uint64_t cur = 0;
-    for (uint32_t l = 0; l < num_links; ++l) {
-        link_off[l] = cur;
-        if (l + 1 == num_links) {
-            link_len[l] = total_bytes - cur;
-        } else {
-            uint64_t share = ((total_bytes - cur) / (num_links - l) + 4095ULL) & ~4095ULL;
-            share = std::min<uint64_t>(share, total_bytes - cur);
-            link_len[l] = share;
+    if (num_waves == 0) num_waves = 1;
+
+    struct WaveLinkSpan {
+        uint64_t off = 0;
+        uint64_t len = 0;
+    };
+    std::vector<std::vector<WaveLinkSpan>> spans(num_waves, std::vector<WaveLinkSpan>(num_links));
+    for (uint32_t w = 0; w < num_waves; ++w) {
+        size_t b_lo = 0, b_hi = 0;
+        uint64_t f_lo = 0, f_hi = 0;
+        direct_wave_bounds(w, num_waves, total_payload_bytes, b_lo, b_hi, f_lo, f_hi);
+        uint64_t cur = f_lo;
+        for (uint32_t l = 0; l < num_links; ++l) {
+            spans[w][l].off = cur;
+            if (l + 1 == num_links) {
+                spans[w][l].len = f_hi - cur;
+            } else {
+                uint64_t rem = f_hi - cur;
+                uint64_t share = ((rem / (num_links - l)) + 4095ULL) & ~4095ULL;
+                share = std::min<uint64_t>(share, rem);
+                spans[w][l].len = share;
+            }
+            cur += spans[w][l].len;
         }
-        cur += link_len[l];
     }
 
+    static constexpr uint64_t kImmWrIdTag = 0xFFFFFFFF00000000ULL;
     std::atomic<bool> transfer_err{false};
     std::atomic<uint32_t> ready_threads{0};
     std::atomic<bool> go{false};
+    std::vector<std::atomic<uint32_t>> wave_arrived(num_waves);
+    std::vector<std::atomic<uint32_t>> wave_release(num_waves);
+    for (uint32_t w = 0; w < num_waves; ++w) {
+        wave_arrived[w].store(0, std::memory_order_relaxed);
+        wave_release[w].store(0, std::memory_order_relaxed);
+    }
+
     std::vector<std::thread> workers;
     workers.reserve(num_links);
 
     for (uint32_t l = 0; l < num_links; ++l) {
         workers.emplace_back([&, l]() {
             DirectQpGroup& lk = *links[l];
-            const uint64_t base_off = link_off[l];
-            const uint64_t total_l = link_len[l];
-            const uint64_t n_chunks = (total_l + chunk_bytes - 1ULL) / chunk_bytes;
             std::vector<uint32_t> inflight(qps_per_link, 0);
+            uint32_t imm_inflight = 0;
+            ibv_wc wcs[32];
 
             ready_threads.fetch_add(1, std::memory_order_release);
             while (!go.load(std::memory_order_acquire)) {}
-            if (total_l == 0) return;
 
-            uint64_t next_chunk = 0;
-            uint64_t total_completed = 0;
-            ibv_wc wcs[32];
+            for (uint32_t w = 0; w < num_waves && !transfer_err.load(std::memory_order_relaxed); ++w) {
+                const uint64_t base_off = spans[w][l].off;
+                const uint64_t total_l = spans[w][l].len;
+                const uint64_t n_chunks = (total_l + chunk_bytes - 1ULL) / chunk_bytes;
 
-            while (total_completed < n_chunks && !transfer_err.load(std::memory_order_relaxed)) {
-                for (uint32_t q = 0; q < qps_per_link && next_chunk < n_chunks; ++q) {
-                    while (inflight[q] < max_inflight && next_chunk < n_chunks) {
-                        uint64_t rel = next_chunk * chunk_bytes;
-                        uint64_t len = std::min<uint64_t>(chunk_bytes, total_l - rel);
-                        uint64_t abs_off = base_off + rel;
+                uint64_t next_chunk = 0;
+                uint64_t total_completed = 0;
 
-                        ibv_sge sge{};
-                        sge.addr = reinterpret_cast<uint64_t>(base_ptr + abs_off);
-                        sge.length = static_cast<uint32_t>(len);
-                        sge.lkey = lk.hca->mr->lkey;
+                while (total_completed < n_chunks && !transfer_err.load(std::memory_order_relaxed)) {
+                    for (uint32_t q = 0; q < qps_per_link && next_chunk < n_chunks; ++q) {
+                        while (inflight[q] < max_inflight && next_chunk < n_chunks) {
+                            uint64_t rel = next_chunk * chunk_bytes;
+                            uint64_t len = std::min<uint64_t>(chunk_bytes, total_l - rel);
+                            uint64_t abs_off = base_off + rel;
 
-                        ibv_send_wr wr{};
-                        wr.wr_id = next_chunk;
-                        wr.sg_list = &sge;
-                        wr.num_sge = 1;
-                        wr.opcode = IBV_WR_RDMA_WRITE;
-                        wr.send_flags = IBV_SEND_SIGNALED;
-                        wr.wr.rdma.remote_addr = lk.remote_addr + abs_off;
-                        wr.wr.rdma.rkey = lk.remote_rkey;
+                            ibv_sge sge{};
+                            sge.addr = reinterpret_cast<uint64_t>(base_ptr + abs_off);
+                            sge.length = static_cast<uint32_t>(len);
+                            sge.lkey = lk.hca->mr->lkey;
 
-                        ibv_send_wr* bad = nullptr;
-                        if (ibv_post_send(lk.qps[q], &wr, &bad) != 0) {
-                            transfer_err.store(true, std::memory_order_relaxed);
-                            return;
+                            ibv_send_wr wr{};
+                            wr.wr_id = next_chunk;
+                            wr.sg_list = &sge;
+                            wr.num_sge = 1;
+                            wr.opcode = IBV_WR_RDMA_WRITE;
+                            wr.send_flags = IBV_SEND_SIGNALED;
+                            wr.wr.rdma.remote_addr = lk.remote_addr + abs_off;
+                            wr.wr.rdma.rkey = lk.remote_rkey;
+
+                            ibv_send_wr* bad = nullptr;
+                            if (ibv_post_send(lk.qps[q], &wr, &bad) != 0) {
+                                transfer_err.store(true, std::memory_order_relaxed);
+                                break;
+                            }
+                            ++inflight[q];
+                            ++next_chunk;
                         }
-                        ++inflight[q];
-                        ++next_chunk;
+                    }
+                    for (uint32_t q = 0; q < qps_per_link; ++q) {
+                        if (inflight[q] == 0 && !(l == 0 && q == 0 && imm_inflight > 0)) continue;
+                        int n = ibv_poll_cq(lk.cqs[q], 32, wcs);
+                        if (n < 0) { transfer_err.store(true, std::memory_order_relaxed); break; }
+                        for (int i = 0; i < n; ++i) {
+                            if (wcs[i].status != IBV_WC_SUCCESS) {
+                                transfer_err.store(true, std::memory_order_relaxed);
+                                break;
+                            }
+                            if ((wcs[i].wr_id & kImmWrIdTag) == kImmWrIdTag) {
+                                if (imm_inflight > 0) --imm_inflight;
+                            } else {
+                                --inflight[q];
+                                ++total_completed;
+                            }
+                        }
                     }
                 }
-                for (uint32_t q = 0; q < qps_per_link; ++q) {
-                    if (inflight[q] == 0) continue;
-                    int n = ibv_poll_cq(lk.cqs[q], 32, wcs);
-                    if (n < 0) { transfer_err.store(true, std::memory_order_relaxed); return; }
+
+                // Wave barrier across all PFs: once every PF's RDMA WRITEs for wave w are ACKed,
+                // link 0 posts 0-byte RDMA_WRITE_WITH_IMM (imm_tag ^ w) so receiver immediately hashes wave w!
+                wave_arrived[w].fetch_add(1, std::memory_order_acq_rel);
+                if (l == 0) {
+                    while (wave_arrived[w].load(std::memory_order_acquire) < num_links &&
+                           !transfer_err.load(std::memory_order_relaxed)) {}
+                    if (!transfer_err.load(std::memory_order_relaxed)) {
+                        ibv_send_wr imm_wr{};
+                        imm_wr.wr_id = kImmWrIdTag | w;
+                        imm_wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
+                        imm_wr.send_flags = IBV_SEND_SIGNALED;
+                        imm_wr.imm_data = htonl(imm_tag ^ w);
+                        imm_wr.wr.rdma.remote_addr = lk.remote_addr;
+                        imm_wr.wr.rdma.rkey = lk.remote_rkey;
+                        ibv_send_wr* bad = nullptr;
+                        if (ibv_post_send(lk.qps[0], &imm_wr, &bad) != 0) {
+                            transfer_err.store(true, std::memory_order_relaxed);
+                        } else {
+                            ++imm_inflight;
+                        }
+                    }
+                    wave_release[w].store(1, std::memory_order_release);
+                } else {
+                    while (wave_release[w].load(std::memory_order_acquire) == 0 &&
+                           !transfer_err.load(std::memory_order_relaxed)) {}
+                }
+            }
+
+            // Drain all remaining signaled IMM completions on link 0 QP 0
+            if (l == 0) {
+                while (imm_inflight > 0 && !transfer_err.load(std::memory_order_relaxed)) {
+                    int n = ibv_poll_cq(lk.cqs[0], 32, wcs);
+                    if (n < 0) { transfer_err.store(true, std::memory_order_relaxed); break; }
                     for (int i = 0; i < n; ++i) {
                         if (wcs[i].status != IBV_WC_SUCCESS) {
                             transfer_err.store(true, std::memory_order_relaxed);
-                            return;
+                            break;
                         }
-                        --inflight[q];
-                        ++total_completed;
+                        if ((wcs[i].wr_id & kImmWrIdTag) == kImmWrIdTag && imm_inflight > 0) --imm_inflight;
                     }
                 }
             }
@@ -1633,30 +1741,6 @@ bool blast_direct_rdma(const std::vector<std::unique_ptr<DirectQpGroup>>& links,
     go.store(true, std::memory_order_release);
     for (auto& th : workers) th.join();
 
-    if (!transfer_err.load()) {
-        // Every link write has completed locally (acked by remote RNIC) -> signal completion via WRITE_WITH_IMM!
-        ibv_send_wr imm_wr{};
-        imm_wr.wr_id = 0xFFFFFFFFULL;
-        imm_wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
-        imm_wr.send_flags = IBV_SEND_SIGNALED;
-        imm_wr.imm_data = htonl(imm_tag);
-        imm_wr.wr.rdma.remote_addr = links[0]->remote_addr;
-        imm_wr.wr.rdma.rkey = links[0]->remote_rkey;
-        ibv_send_wr* bad = nullptr;
-        if (ibv_post_send(links[0]->qps[0], &imm_wr, &bad) != 0) {
-            transfer_err.store(true);
-        } else {
-            ibv_wc wc{};
-            while (true) {
-                int n = ibv_poll_cq(links[0]->cqs[0], 1, &wc);
-                if (n < 0) { transfer_err.store(true); break; }
-                if (n > 0) {
-                    if (wc.status != IBV_WC_SUCCESS) transfer_err.store(true);
-                    break;
-                }
-            }
-        }
-    }
     out_rdma_s = std::chrono::duration<double>(Clock::now() - t0).count();
     return !transfer_err.load();
 }
@@ -1808,10 +1892,13 @@ bool execute_direct_push(DaemonState& ds, const PushOptions& opt, std::string& j
             err_out = "state exceeds remote direct_shm slab size";
             return false;
         }
+        const uint32_t num_waves = choose_direct_waves(hdr, opt.verify);
         WireDirectPushCmd cmd{};
         cmd.state_hdr = hdr;
         cmd.verify_checksum = opt.verify ? 1u : 0u;
         cmd.seq_id = peer.seq_id++;
+        cmd.num_waves = num_waves;
+        cmd.pad = 0;
 
         WireWindowReady wrdy{};
         if (!send_all(peer.cfd, &cmd, sizeof(cmd)) || !recv_all(peer.cfd, &wrdy, sizeof(wrdy)) || wrdy.ok != 1) {
@@ -1821,10 +1908,10 @@ bool execute_direct_push(DaemonState& ds, const PushOptions& opt, std::string& j
             return false;
         }
 
-        const uint32_t imm_tag = static_cast<uint32_t>((hdr.session_id & 0xFFFFFFFFu) ^ cmd.seq_id);
+        const uint32_t imm_tag = static_cast<uint32_t>((hdr.session_id & 0xFFFFFFFFu) ^ (cmd.seq_id * 0x9e3779b1u));
         double rdma_s = 0.0;
-        if (!blast_direct_rdma(peer.links, ds.direct_shm.ptr, total_file_bytes, peer.chunk_bytes,
-                               peer.qps_per_link, peer.max_inflight, imm_tag, rdma_s)) {
+        if (!blast_direct_rdma(peer.links, ds.direct_shm.ptr, hdr.total_payload_bytes, peer.chunk_bytes,
+                               peer.qps_per_link, peer.max_inflight, imm_tag, num_waves, rdma_s)) {
             ds.direct_peers.erase(it);
             err_out = "direct RDMA WRITE failed";
             return false;
@@ -1917,37 +2004,67 @@ void serve_direct_connection(int cfd, const WirePushRequest& req, DaemonState& d
     send_all(cfd, &ready, sizeof(ready));
     if (!conn_ok) { close(cfd); return; }
 
-    // Persistent zero-copy receive loop over the connected QPs!
+    // Persistent zero-copy receive loop over the connected QPs with pipelined wave-overlapped parallel XXH64!
     while (!g_stop.load(std::memory_order_relaxed)) {
         WireDirectPushCmd cmd{};
         if (!recv_all(cfd, &cmd, sizeof(cmd))) break;
         std::string verr;
         const uint64_t total_file = sizeof(cmd.state_hdr) + cmd.state_hdr.total_payload_bytes;
+        const uint32_t num_waves = std::clamp<uint32_t>(cmd.num_waves == 0 ? 1u : cmd.num_waves, 1u, 16u);
         bool ok = qwen4_rdma::validate_header(cmd.state_hdr, verr) &&
-                  total_file <= ds.direct_shm.bytes &&
-                  links[0]->post_imm_recv(0, cmd.seq_id);
+                  total_file <= ds.direct_shm.bytes;
+        for (uint32_t w = 0; ok && w < num_waves; ++w) {
+            if (!links[0]->post_imm_recv(0, static_cast<uint64_t>(cmd.seq_id) * 32ULL + w)) ok = false;
+        }
         WireWindowReady wrdy{ok ? 1u : 0u, cmd.seq_id, total_file};
         if (!send_all(cfd, &wrdy, sizeof(wrdy))) break;
         if (!ok) continue;
 
         auto t0 = Clock::now();
-        const uint32_t expected_tag = static_cast<uint32_t>((cmd.state_hdr.session_id & 0xFFFFFFFFu) ^ cmd.seq_id);
+        const uint32_t expected_tag = static_cast<uint32_t>(
+            (cmd.state_hdr.session_id & 0xFFFFFFFFu) ^ (cmd.seq_id * 0x9e3779b1u));
+        const bool use_parallel = (cmd.state_hdr.flags & qwen4_rdma::kFlagParallelXxh64) != 0;
+        const uint8_t* pay_ptr = ds.direct_shm.ptr + sizeof(cmd.state_hdr);
+        const size_t pay_bytes = static_cast<size_t>(cmd.state_hdr.total_payload_bytes);
+        const size_t n_blocks = use_parallel ? qwen4_rdma::parallel_xxh64_block_count(pay_bytes) : 0;
+        std::vector<uint64_t> leaves(n_blocks, 0);
+
         uint32_t got_imm = 0;
-        const bool imm_ok = links[0]->poll_imm_recv(0, got_imm, 30000) && (got_imm == expected_tag);
-        double wire_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-        std::atomic_thread_fence(std::memory_order_acquire);
+        bool imm_ok = true;
+        auto t_last_imm = t0;
+        for (uint32_t w = 0; w < num_waves; ++w) {
+            if (!links[0]->poll_imm_recv(0, got_imm, 30000) || got_imm != (expected_tag ^ w)) {
+                imm_ok = false;
+                break;
+            }
+            t_last_imm = Clock::now();
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (cmd.verify_checksum && use_parallel) {
+                size_t b_lo = 0, b_hi = 0;
+                uint64_t f_lo = 0, f_hi = 0;
+                direct_wave_bounds(w, num_waves, cmd.state_hdr.total_payload_bytes, b_lo, b_hi, f_lo, f_hi);
+                qwen4_rdma::global_hash_pool().hash_blocks(
+                    pay_ptr, pay_bytes, b_lo, b_hi, leaves.data(), qwen4_rdma::kPayloadHashSeed);
+            }
+        }
+        double wire_ms = std::chrono::duration<double, std::milli>(t_last_imm - t0).count();
 
         uint64_t actual_crc = cmd.state_hdr.payload_xxh64;
         uint64_t verify_us = 0;
         bool crc_ok = imm_ok;
         if (imm_ok && cmd.verify_checksum) {
-            auto vt0 = Clock::now();
-            actual_crc = qwen4_rdma::xxh64_bytes(
-                ds.direct_shm.ptr + sizeof(cmd.state_hdr),
-                static_cast<size_t>(cmd.state_hdr.total_payload_bytes),
-                0x517cc1b727220a95ULL);
-            verify_us = static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - vt0).count());
+            if (use_parallel) {
+                actual_crc = qwen4_rdma::parallel_xxh64_finalize(
+                    leaves.data(), n_blocks, cmd.state_hdr.total_payload_bytes, qwen4_rdma::kPayloadHashSeed);
+                // Exposed tail verify latency AFTER final wave IMM arrived
+                verify_us = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t_last_imm).count());
+            } else {
+                auto vt0 = Clock::now();
+                actual_crc = qwen4_rdma::xxh64_bytes(pay_ptr, pay_bytes, qwen4_rdma::kPayloadHashSeed);
+                verify_us = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - vt0).count());
+            }
             crc_ok = (actual_crc == cmd.state_hdr.payload_xxh64);
         }
         std::atomic_thread_fence(std::memory_order_release);
@@ -2061,7 +2178,9 @@ void handle_push_connection(int cfd, DaemonState& ds) {
         const uint64_t total = req.state_hdr.total_payload_bytes;
         std::vector<uint8_t> buf(static_cast<size_t>(std::min<uint64_t>(std::max<uint64_t>(req.chunk_bytes, 4096ULL), 64ULL * 1024ULL * 1024ULL)));
         uint64_t got = 0;
-        qwen4_rdma::Xxh64Stream hasher(0x517cc1b727220a95ULL);
+        const bool use_parallel = (req.state_hdr.flags & qwen4_rdma::kFlagParallelXxh64) != 0;
+        qwen4_rdma::Xxh64Stream legacy_hasher(qwen4_rdma::kPayloadHashSeed);
+        qwen4_rdma::ParallelXxh64Stream par_hasher(qwen4_rdma::kPayloadHashSeed);
         uint64_t shm_us = 0;
         bool io_ok = true;
 
@@ -2069,7 +2188,8 @@ void handle_push_connection(int cfd, DaemonState& ds) {
             size_t n = static_cast<size_t>(std::min<uint64_t>(buf.size(), total - got));
             if (!recv_all(cfd, buf.data(), n)) { io_ok = false; break; }
             if (req.verify_checksum) {
-                hasher.update(buf.data(), n);
+                if (use_parallel) par_hasher.update(buf.data(), n);
+                else legacy_hasher.update(buf.data(), n);
             }
             if (do_shm && shm_out) {
                 auto st0 = Clock::now();
@@ -2079,7 +2199,7 @@ void handle_push_connection(int cfd, DaemonState& ds) {
             got += n;
         }
         double elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-        const uint64_t actual_crc = hasher.digest();
+        const uint64_t actual_crc = use_parallel ? par_hasher.digest() : legacy_hasher.digest();
 
         WirePushResult res{};
         bool crc_ok = io_ok && (!req.verify_checksum || actual_crc == req.state_hdr.payload_xxh64);
@@ -2194,7 +2314,9 @@ void handle_push_connection(int cfd, DaemonState& ds) {
     const uint32_t expected_tag = static_cast<uint32_t>(req.state_hdr.session_id & 0xFFFFFFFFu);
 
     WirePushResult res{};
-    qwen4_rdma::Xxh64Stream hasher(0x517cc1b727220a95ULL);
+    const bool use_parallel = (req.state_hdr.flags & qwen4_rdma::kFlagParallelXxh64) != 0;
+    qwen4_rdma::Xxh64Stream legacy_hasher(qwen4_rdma::kPayloadHashSeed);
+    qwen4_rdma::ParallelXxh64Stream par_hasher(qwen4_rdma::kPayloadHashSeed);
     uint64_t verify_us = 0;
     uint64_t shm_us = 0;
     bool all_imm_ok = true;
@@ -2206,7 +2328,8 @@ void handle_push_connection(int cfd, DaemonState& ds) {
         if (all_imm_ok && req.verify_checksum) {
             auto vt0 = Clock::now();
             for (uint32_t l = 0; l < req.num_links; ++l) {
-                hasher.update(links[l]->slab.ptr, req.slab_bytes);
+                if (use_parallel) par_hasher.update(links[l]->slab.ptr, req.slab_bytes);
+                else legacy_hasher.update(links[l]->slab.ptr, req.slab_bytes);
             }
             verify_us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - vt0).count());
         }
@@ -2240,7 +2363,8 @@ void handle_push_connection(int cfd, DaemonState& ds) {
                 if (lb == 0) continue;
                 if (req.verify_checksum) {
                     auto vt0 = Clock::now();
-                    hasher.update(links[l]->slab.ptr, lb);
+                    if (use_parallel) par_hasher.update(links[l]->slab.ptr, lb);
+                    else legacy_hasher.update(links[l]->slab.ptr, lb);
                     verify_us += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - vt0).count());
                 }
                 if (do_shm && shm_out) {
@@ -2255,7 +2379,7 @@ void handle_push_connection(int cfd, DaemonState& ds) {
     }
 
     double elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-    const uint64_t actual_crc = hasher.digest();
+    const uint64_t actual_crc = use_parallel ? par_hasher.digest() : legacy_hasher.digest();
     bool crc_ok = all_imm_ok && (!req.verify_checksum || actual_crc == req.state_hdr.payload_xxh64);
     if (do_shm) {
         shm_out.close();
@@ -2340,9 +2464,9 @@ void send_http_json(int fd, int code, const char* status, const std::string& bod
 }
 
 void run_http_ctrl(DaemonState& ds) {
-    int lfd = listen_tcp(ds.ctrl_port, true);
+    int lfd = listen_tcp_bind(ds.ctrl_bind, ds.ctrl_port);
     if (lfd < 0) {
-        std::cerr << "[ctrl] bind failed on 127.0.0.1:" << ds.ctrl_port << "\n";
+        std::cerr << "[ctrl] bind failed on " << ds.ctrl_bind << ":" << ds.ctrl_port << "\n";
         return;
     }
     while (!g_stop.load(std::memory_order_relaxed)) {
@@ -2385,9 +2509,11 @@ void run_http_ctrl(DaemonState& ds) {
             os << "{\"ok\":true,\"transport\":\"" << ds.transport << "\","
                << "\"mem_mode\":\"" << mem_mode_name(ds.mem_mode) << "\","
                << "\"rdma_port\":" << ds.rdma_port << ",\"ctrl_port\":" << ds.ctrl_port << ","
+               << "\"ctrl_bind\":\"" << ds.ctrl_bind << "\","
                << "\"shm_dir\":\"" << ds.shm_dir << "\","
                << "\"direct_shm_path\":\"" << ds.direct_shm.path << "\","
                << "\"direct_shm_mib\":" << (ds.direct_shm.bytes >> 20) << ","
+               << "\"parallel_xxh64\":true,\"hash_threads\":" << qwen4_rdma::global_hash_pool().thread_count() << ","
                << "\"hca_count\":" << ds.hcas.size() << ","
                << "\"active_sessions\":" << ds.sessions.size() << ","
                << "\"total_sessions_rx\":" << ds.total_sessions_rx << ","
@@ -2537,6 +2663,7 @@ int main(int argc, char** argv) {
     int forced_gid = -1;
     uint16_t rdma_port = 18520;
     uint16_t ctrl_port = 18521;
+    std::string ctrl_bind = "127.0.0.1";
     std::string shm_dir = "/tmp/qwen4_rdma";
     std::string direct_shm_path;
     uint64_t direct_shm_mib = 3072;
@@ -2553,6 +2680,7 @@ int main(int argc, char** argv) {
             rdma_port = static_cast<uint16_t>(std::stoi(val()));
             po.rdma_port = rdma_port;
         } else if (a == "--ctrl-port") ctrl_port = static_cast<uint16_t>(std::stoi(val()));
+        else if (a == "--ctrl-bind") ctrl_bind = val();
         else if (a == "--shm-dir") shm_dir = val();
         else if (a == "--direct-shm") direct_shm_path = val();
         else if (a == "--direct-shm-mib") direct_shm_mib = std::strtoull(val().c_str(), nullptr, 10);
@@ -2622,7 +2750,9 @@ int main(int argc, char** argv) {
     ds.transport = po.transport;
     ds.rdma_port = rdma_port;
     ds.ctrl_port = ctrl_port;
+    ds.ctrl_bind = ctrl_bind;
     ds.default_slab_mib = po.slab_mib;
+    (void)qwen4_rdma::global_hash_pool();  // Pre-spawn persistent parallel XXH64 worker pool
     if (po.transport == "rdma") {
         ds.hcas = discover_hcas(po.req_devs, forced_gid);
         if (ds.hcas.empty()) {
