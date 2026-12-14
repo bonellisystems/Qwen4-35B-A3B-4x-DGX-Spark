@@ -22,6 +22,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cinttypes>
+#include <cmath>
 #include <condition_variable>
 #include <csignal>
 #include <cstdint>
@@ -268,11 +269,54 @@ struct ParsedRequestJson {
     bool has_best_of_n = false;
     int best_of_n = 1;
     bool has_messages = false;
+    size_t messages_count = 0;
+    bool has_prompt = false;
+    bool max_tokens_invalid = false;
+    bool temperature_invalid = false;
     bool has_tools = false;
     bool has_multimodal = false;
     size_t prompt_chars = 0;
     std::string prefix_key;
 };
+
+bool is_valid_utf8(std::string_view sv) {
+    const auto* p = reinterpret_cast<const uint8_t*>(sv.data());
+    const size_t n = sv.size();
+    size_t i = 0;
+    while (i < n) {
+        uint8_t b0 = p[i];
+        if (b0 <= 0x7F) {
+            ++i;
+        } else if (b0 >= 0xC2 && b0 <= 0xDF) {
+            if (i + 1 >= n || (p[i + 1] & 0xC0) != 0x80) return false;
+            i += 2;
+        } else if (b0 == 0xE0) {
+            if (i + 2 >= n || p[i + 1] < 0xA0 || p[i + 1] > 0xBF || (p[i + 2] & 0xC0) != 0x80) return false;
+            i += 3;
+        } else if ((b0 >= 0xE1 && b0 <= 0xEC) || (b0 >= 0xEE && b0 <= 0xEF)) {
+            if (i + 2 >= n || (p[i + 1] & 0xC0) != 0x80 || (p[i + 2] & 0xC0) != 0x80) return false;
+            i += 3;
+        } else if (b0 == 0xED) {
+            if (i + 2 >= n || p[i + 1] < 0x80 || p[i + 1] > 0x9F || (p[i + 2] & 0xC0) != 0x80) return false;
+            i += 3;
+        } else if (b0 == 0xF0) {
+            if (i + 3 >= n || p[i + 1] < 0x90 || p[i + 1] > 0xBF ||
+                (p[i + 2] & 0xC0) != 0x80 || (p[i + 3] & 0xC0) != 0x80) return false;
+            i += 4;
+        } else if (b0 >= 0xF1 && b0 <= 0xF3) {
+            if (i + 3 >= n || (p[i + 1] & 0xC0) != 0x80 ||
+                (p[i + 2] & 0xC0) != 0x80 || (p[i + 3] & 0xC0) != 0x80) return false;
+            i += 4;
+        } else if (b0 == 0xF4) {
+            if (i + 3 >= n || p[i + 1] < 0x80 || p[i + 1] > 0x8F ||
+                (p[i + 2] & 0xC0) != 0x80 || (p[i + 3] & 0xC0) != 0x80) return false;
+            i += 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
 
 class JsonScanner {
 public:
@@ -316,8 +360,21 @@ public:
                     case 'u': {
                         uint32_t cp = 0;
                         if (!parse_hex4(cp)) return fail("invalid \\uXXXX escape");
+                        if (cp >= 0xD800 && cp <= 0xDBFF) {
+                            if (pos_ + 2 > s_.size() || s_[pos_] != '\\' || s_[pos_ + 1] != 'u') {
+                                return fail("unpaired UTF-16 high surrogate");
+                            }
+                            pos_ += 2;
+                            uint32_t lo = 0;
+                            if (!parse_hex4(lo) || lo < 0xDC00 || lo > 0xDFFF) {
+                                return fail("invalid UTF-16 low surrogate");
+                            }
+                            cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                        } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                            return fail("unpaired UTF-16 low surrogate");
+                        }
                         if (out) append_utf8(*out, cp);
-                        decoded_len += (cp <= 0x7F) ? 1u : (cp <= 0x7FF ? 2u : 3u);
+                        decoded_len += (cp <= 0x7F) ? 1u : (cp <= 0x7FF ? 2u : (cp <= 0xFFFF ? 3u : 4u));
                         break;
                     }
                     default:
@@ -331,9 +388,11 @@ public:
         return fail("unterminated string");
     }
 
-    bool skip_number(int64_t* out_int = nullptr, bool* is_int = nullptr) {
+    bool skip_number(int64_t* out_int = nullptr, bool* is_int = nullptr,
+                     double* out_double = nullptr, bool* is_double = nullptr) {
         const size_t start = pos_;
         if (is_int) *is_int = false;
+        if (is_double) *is_double = false;
         if (pos_ < s_.size() && s_[pos_] == '-') ++pos_;
         if (pos_ >= s_.size()) return fail("invalid number");
         if (s_[pos_] == '0') {
@@ -357,14 +416,25 @@ public:
             if (pos_ >= s_.size() || s_[pos_] < '0' || s_[pos_] > '9') return fail("invalid exponent");
             while (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') ++pos_;
         }
-        if (!frac_or_exp && out_int) {
+        if (out_int || out_double) {
             std::string tmp(s_.substr(start, pos_ - start));
-            char* endp = nullptr;
-            errno = 0;
-            long long v = std::strtoll(tmp.c_str(), &endp, 10);
-            if (errno == 0 && endp && *endp == '\0') {
-                *out_int = static_cast<int64_t>(v);
-                if (is_int) *is_int = true;
+            if (!frac_or_exp && out_int) {
+                char* endp = nullptr;
+                errno = 0;
+                long long v = std::strtoll(tmp.c_str(), &endp, 10);
+                if (errno == 0 && endp && *endp == '\0') {
+                    *out_int = static_cast<int64_t>(v);
+                    if (is_int) *is_int = true;
+                }
+            }
+            if (out_double) {
+                char* endp = nullptr;
+                errno = 0;
+                double dv = std::strtod(tmp.c_str(), &endp);
+                if (errno == 0 && endp && *endp == '\0' && std::isfinite(dv)) {
+                    *out_double = dv;
+                    if (is_double) *is_double = true;
+                }
             }
         }
         return true;
@@ -477,8 +547,13 @@ private:
         } else if (cp <= 0x7FF) {
             out.push_back(static_cast<char>(0xC0 | ((cp >> 6) & 0x1F)));
             out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-        } else {
+        } else if (cp <= 0xFFFF) {
             out.push_back(static_cast<char>(0xE0 | ((cp >> 12) & 0x0F)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else {
+            out.push_back(static_cast<char>(0xF0 | ((cp >> 18) & 0x07)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
             out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
             out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
         }
@@ -553,7 +628,7 @@ bool parse_message_content_array(JsonScanner& sc, std::string& text_out, bool& m
 }
 
 bool parse_messages_array(JsonScanner& sc, std::vector<std::string>& prefix_parts, bool& multimodal,
-                          size_t& prompt_chars) {
+                          size_t& prompt_chars, size_t& messages_count) {
     if (sc.peek() != '[') return sc.fail("messages must be a list of objects");
     sc.advance();
     sc.skip_ws();
@@ -608,6 +683,7 @@ bool parse_messages_array(JsonScanner& sc, std::vector<std::string>& prefix_part
             prefix_parts.push_back(std::move(part));
         }
         ++msg_idx;
+        ++messages_count;
         sc.skip_ws();
         if (sc.peek() == ']') {
             sc.advance();
@@ -620,6 +696,10 @@ bool parse_messages_array(JsonScanner& sc, std::vector<std::string>& prefix_part
 
 ParsedRequestJson parse_request_json(std::string_view raw) {
     ParsedRequestJson res;
+    if (!is_valid_utf8(raw)) {
+        res.error = "invalid UTF-8 encoding";
+        return res;
+    }
     JsonScanner sc(raw);
     sc.skip_ws();
     if (sc.peek() != '{') {
@@ -721,17 +801,49 @@ ParsedRequestJson parse_request_json(std::string_view raw) {
                     if (!sc.skip_value(1)) { res.error = "invalid JSON: " + sc.error(); return res; }
                 } else {
                     res.has_messages = true;
-                    if (!parse_messages_array(sc, prefix_parts, res.has_multimodal, res.prompt_chars)) {
+                    if (!parse_messages_array(sc, prefix_parts, res.has_multimodal, res.prompt_chars, res.messages_count)) {
                         res.error = sc.error();
                         return res;
                     }
                 }
+            } else if (tf.key == "max_tokens" || tf.key == "max_completion_tokens") {
+                if (raw.substr(sc.pos(), 4) == "null") {
+                    if (!sc.skip_value(1)) { res.error = "invalid JSON: " + sc.error(); return res; }
+                } else if (sc.peek() == '-' || (sc.peek() >= '0' && sc.peek() <= '9')) {
+                    int64_t v = 0;
+                    bool is_int = false;
+                    if (!sc.skip_number(&v, &is_int)) { res.error = "invalid JSON: " + sc.error(); return res; }
+                    if (!is_int || v < 1 || v > 1048576) {
+                        res.max_tokens_invalid = true;
+                    }
+                } else {
+                    if (!sc.skip_value(1)) { res.error = "invalid JSON: " + sc.error(); return res; }
+                    res.max_tokens_invalid = true;
+                }
+            } else if (tf.key == "temperature") {
+                if (raw.substr(sc.pos(), 4) == "null") {
+                    if (!sc.skip_value(1)) { res.error = "invalid JSON: " + sc.error(); return res; }
+                } else if (sc.peek() == '-' || (sc.peek() >= '0' && sc.peek() <= '9')) {
+                    double dv = 0.0;
+                    bool is_num = false;
+                    if (!sc.skip_number(nullptr, nullptr, &dv, &is_num)) { res.error = "invalid JSON: " + sc.error(); return res; }
+                    if (!is_num || dv < 0.0 || dv > 2.0) {
+                        res.temperature_invalid = true;
+                    }
+                } else {
+                    if (!sc.skip_value(1)) { res.error = "invalid JSON: " + sc.error(); return res; }
+                    res.temperature_invalid = true;
+                }
             } else if (tf.key == "prompt") {
-                if (sc.peek() == '"') {
+                if (raw.substr(sc.pos(), 4) == "null") {
+                    if (!sc.skip_value(1)) { res.error = "invalid JSON: " + sc.error(); return res; }
+                } else if (sc.peek() == '"') {
+                    res.has_prompt = true;
                     size_t plen = 0;
                     if (!sc.parse_string(&prompt_str, &plen)) { res.error = "invalid JSON: " + sc.error(); return res; }
                     res.prompt_chars += plen;
                 } else {
+                    res.has_prompt = true;
                     const size_t ps = sc.pos();
                     if (!sc.skip_value(1)) { res.error = "invalid JSON: " + sc.error(); return res; }
                     res.prompt_chars += (sc.pos() - ps);
@@ -2537,10 +2649,31 @@ private:
             return;
         }
 
-        std::string_view body_sv = s->cli_body.empty() ? std::string_view("{}") : std::string_view(s->cli_body);
+        if (s->cli_body.empty()) {
+            send_error_json(s, 400, "Bad Request", "empty request body");
+            return;
+        }
+        std::string_view body_sv(s->cli_body);
         ParsedRequestJson parsed = parse_request_json(body_sv);
         if (!parsed.ok) {
             send_error_json(s, 400, "Bad Request", parsed.error);
+            return;
+        }
+        if ((s->req_path == "/v1/chat/completions" || s->req_path == "/v1/messages") &&
+            (!parsed.has_messages || parsed.messages_count == 0)) {
+            send_error_json(s, 400, "Bad Request", "messages must be a non-empty list of objects");
+            return;
+        }
+        if (s->req_path == "/v1/completions" && !parsed.has_prompt) {
+            send_error_json(s, 400, "Bad Request", "prompt is required");
+            return;
+        }
+        if (parsed.max_tokens_invalid) {
+            send_error_json(s, 400, "Bad Request", "max_tokens must be an integer between 1 and 1048576");
+            return;
+        }
+        if (parsed.temperature_invalid) {
+            send_error_json(s, 400, "Bad Request", "temperature must be a finite number between 0 and 2");
             return;
         }
 

@@ -1,0 +1,64 @@
+{
+  "replay_id": "bug01_validation_dos_missing_messages_empty_body_bounds_utf8",
+  "discovered_on": "spark1:8080 (qwen4_router_cpp -> basalt.w25_t4.cubit)",
+  "root_cause": "qwen4_router_cpp and qwen4_router.py converted empty POST bodies into '{}', forwarded missing/empty messages on /v1/chat/completions and /v1/messages, allowed max_tokens=-1 (triggering unbounded 1,048,551-token generation DoS on backend!) and temperature=999, and passed raw invalid UTF-8 and unpaired UTF-16 surrogates through to the Python backend.",
+  "fix": "Strict RFC 3629 UTF-8 check, RFC 8259 surrogate-pair validation, non-empty body and messages enforcement on chat/messages, prompt requirement on completions, max_tokens in [1, 1048576], and finite temperature in [0, 2] at both C++20 and Python router edges.",
+  "cases": [
+    {
+      "name": "empty_body_chat_dos",
+      "method": "POST",
+      "path": "/v1/chat/completions",
+      "raw_body_hex": "",
+      "expected_status": 400
+    },
+    {
+      "name": "missing_messages_chat_dos",
+      "method": "POST",
+      "path": "/v1/chat/completions",
+      "body": {"model": "qwen4-35b-a3b"},
+      "expected_status": 400
+    },
+    {
+      "name": "empty_messages_chat_dos",
+      "method": "POST",
+      "path": "/v1/chat/completions",
+      "body": {"model": "qwen4-35b-a3b", "messages": []},
+      "expected_status": 400
+    },
+    {
+      "name": "missing_messages_anthropic_dos",
+      "method": "POST",
+      "path": "/v1/messages",
+      "body": {"model": "qwen4-35b-a3b"},
+      "expected_status": 400
+    },
+    {
+      "name": "negative_max_tokens_dos",
+      "method": "POST",
+      "path": "/v1/chat/completions",
+      "body": {"model": "qwen4-35b-a3b", "messages": [{"role": "user", "content": "hi"}], "max_tokens": -1},
+      "expected_status": 400
+    },
+    {
+      "name": "huge_temperature_999",
+      "method": "POST",
+      "path": "/v1/chat/completions",
+      "body": {"model": "qwen4-35b-a3b", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8, "temperature": 999},
+      "expected_status": 400
+    },
+    {
+      "name": "invalid_utf8_bytes",
+      "method": "POST",
+      "path": "/v1/chat/completions",
+      "raw_body_hex": "7b226d6f64656c223a227177656e342d3335622d613362222c226d65737361676573223a5b7b22726f6c65223a2275736572222c22636f6e74656e74223a22fffe80227d5d7d",
+      "expected_status": 400
+    },
+    {
+      "name": "unpaired_high_surrogate",
+      "method": "POST",
+      "path": "/v1/chat/completions",
+      "raw_body_ascii": "{\"model\":\"qwen4-35b-a3b\",\"messages\":[{\"role\":\"user\",\"content\":\"\\uD800\"}],\"max_tokens\":4}",
+      "expected_status": 400
+    }
+  ]
+}

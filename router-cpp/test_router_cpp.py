@@ -806,6 +806,43 @@ class RouterCppTests(unittest.TestCase):
             self._stop_router(proc2)
             self._close_mocks(p_srvs + d_srvs + r_srvs)
 
+    def test_09_adversarial_validation_dos_guards(self):
+        srvs, states, urls = self._spawn_mocks(1)
+        proc, rport = self._start_router(urls)
+        try:
+            bad_cases = [
+                ("/v1/chat/completions", b""),
+                ("/v1/chat/completions", b'{"model":"qwen4-35b-a3b"}'),
+                ("/v1/chat/completions", b'{"model":"qwen4-35b-a3b","messages":[]}'),
+                ("/v1/messages", b'{"model":"qwen4-35b-a3b"}'),
+                ("/v1/messages", b'{"model":"qwen4-35b-a3b","messages":[]}'),
+                ("/v1/completions", b'{"model":"qwen4-35b-a3b"}'),
+                ("/v1/chat/completions", b'{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"hi"}],"max_tokens":-1}'),
+                ("/v1/chat/completions", b'{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"hi"}],"max_tokens":0}'),
+                ("/v1/chat/completions", b'{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"hi"}],"max_tokens":999999999}'),
+                ("/v1/chat/completions", b'{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"hi"}],"max_tokens":"ten"}'),
+                ("/v1/chat/completions", b'{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"hi"}],"temperature":999}'),
+                ("/v1/chat/completions", b'{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"hi"}],"temperature":-0.1}'),
+                ("/v1/chat/completions", b'{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"hi"}],"temperature":1e300}'),
+                ("/v1/chat/completions", b'{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"\xff\xfe\x80"}]}'),
+                ("/v1/chat/completions", b'{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"\\uD800"}]}'),
+            ]
+            for path, body in bad_cases:
+                st, raw = self._http(rport, "POST", path, body, {"Content-Type": "application/json"})
+                self.assertEqual(st, 400, f"Expected 400 for {path} {body!r}, got {st}: {raw!r}")
+                self.assertIn("error", json.loads(raw))
+            # Zero backend hits — every malformed/DoS payload was rejected at the C++ router edge!
+            self.assertEqual(states[0]["hits"], 0)
+
+            # Valid surrogate pair & boundary values (temp=2.0, max_tokens=1) MUST still pass!
+            ok_pair = b'{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"emoji \\uD83D\\uDE00"}],"max_tokens":1,"temperature":2.0}'
+            st, raw = self._http(rport, "POST", "/v1/chat/completions", ok_pair, {"Content-Type": "application/json"})
+            self.assertEqual(st, 200, f"Valid surrogate pair failed: {st} {raw!r}")
+            self.assertEqual(states[0]["hits"], 1)
+        finally:
+            self._stop_router(proc)
+            self._close_mocks(srvs)
+
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
