@@ -56,6 +56,9 @@ class CompactionConfig:
     recompact_min_new_turns: int = 20
     preserve_recent_failure_tools: int = 2
     max_failure_tool_chars: int = 3_600
+    enable_evidence_pin: bool = False
+    evidence_pin_max_chars: int = 1_600
+    emergency_tokens: int = 750_000
 
     @classmethod
     def from_override(cls, override: Any = None) -> "CompactionConfig":
@@ -76,14 +79,17 @@ class CompactionConfig:
             "recompact_min_new_turns",
             "preserve_recent_failure_tools",
             "max_failure_tool_chars",
+            "evidence_pin_max_chars",
+            "emergency_tokens",
         ):
             if name in override and override[name] is not None:
                 try:
                     kw[name] = max(0, int(override[name]))
                 except (TypeError, ValueError):
                     pass
-        if "compact_old_reasoning" in override and override["compact_old_reasoning"] is not None:
-            kw["compact_old_reasoning"] = bool(override["compact_old_reasoning"])
+        for bname in ("compact_old_reasoning", "enable_evidence_pin"):
+            if bname in override and override[bname] is not None:
+                kw[bname] = bool(override[bname])
         return cls(**kw)
 
 
@@ -450,14 +456,27 @@ def _apply_compaction_up_to(
     # Identify the most recent failing tool outputs strictly within messages[:watermark_idx]
     # so they preserve richer error diagnostics while keeping the prefix 100% deterministic between epochs.
     preserved_failure_idxs: set[int] = set()
-    if cfg.preserve_recent_failure_tools > 0 and watermark_idx > 0:
+    last_tool_before_wm = -1
+    if watermark_idx > 0:
         fail_idxs: list[int] = []
         for idx in range(watermark_idx):
             m = messages[idx]
             if isinstance(m, dict) and m.get("role") == "tool":
-                if _tool_output_has_failure(_content_to_text(m.get("content"))):
+                last_tool_before_wm = idx
+                if cfg.preserve_recent_failure_tools > 0 and _tool_output_has_failure(
+                    _content_to_text(m.get("content"))
+                ):
                     fail_idxs.append(idx)
-        preserved_failure_idxs = set(fail_idxs[-cfg.preserve_recent_failure_tools :])
+        if cfg.preserve_recent_failure_tools > 0:
+            preserved_failure_idxs = set(fail_idxs[-cfg.preserve_recent_failure_tools :])
+
+    evidence_pin_block = ""
+    if cfg.enable_evidence_pin and last_tool_before_wm >= 0 and cfg.evidence_pin_max_chars > 0:
+        evidence_pin_block = build_deterministic_evidence_pin(
+            messages[:watermark_idx],
+            watermark_idx=watermark_idx,
+            max_chars=cfg.evidence_pin_max_chars,
+        )
 
     for idx, m in enumerate(messages):
         if not isinstance(m, dict):
@@ -496,6 +515,15 @@ def _apply_compaction_up_to(
                     if changed:
                         mc["content"] = new_parts
                         tools_compacted += 1
+                # Attach deterministic L3 Evidence Pin strictly to the last tool message before watermark_idx.
+                # Because it depends ONLY on messages[:watermark_idx], the compacted prefix stays 100% byte-identical
+                # across turns until the next epoch rollover (preserving >=97% KV-cache hit rate and 1-to-1 tool_call_id).
+                if evidence_pin_block and idx == last_tool_before_wm:
+                    cur_c = mc.get("content")
+                    if isinstance(cur_c, str):
+                        mc["content"] = (cur_c + "\n\n" + evidence_pin_block) if cur_c else evidence_pin_block
+                    elif isinstance(cur_c, list):
+                        mc["content"] = [*cur_c, {"type": "text", "text": evidence_pin_block}]
             elif role == "assistant" and cfg.compact_old_reasoning:
                 for rk in ("reasoning_content", "reasoning"):
                     rv = mc.get(rk)
@@ -631,7 +659,14 @@ class CompactionTracker:
             total_tools = new_tool_msgs
             need_advance = (est_sticky > c.trigger_tokens) or (total_tools > c.trigger_tool_msgs)
         else:
-            if est_sticky > c.trigger_tokens and max_safe_wm > prev_wm:
+            if (
+                est_sticky > c.trigger_tokens
+                and max_safe_wm > prev_wm
+                and (
+                    new_assist_turns >= c.recompact_min_new_turns
+                    or est_sticky > c.emergency_tokens
+                )
+            ):
                 need_advance = True
             elif (
                 new_tool_msgs > c.trigger_tool_msgs
@@ -843,3 +878,371 @@ def build_pre_exit_verification_prompt(assessment: dict[str, Any]) -> str:
         "and fix it now. Only return a final text summary if you are 100% certain every requirement and edge "
         "case is verified."
     )
+
+
+# ============================================================================
+# SearchEvo (arXiv:2612.15230) L3 Evidence Pin, L4/L3/L2 Behavioral Telemetry,
+# and Opt-In L2 Anti-Thrash Loop Control (all strictly task-agnostic & OFF by default)
+# ============================================================================
+
+_READ_TOOL_NAME_RE = re.compile(
+    r"(?:read|view|open|cat|get_file|inspect|grep|search|find|list|ls)",
+    re.IGNORECASE,
+)
+
+
+def _canonical_tool_call(tc: dict[str, Any]) -> tuple[str, str, dict[str, Any]]:
+    """Extract (tool_name, canonical_args_json, parsed_args_dict) deterministically."""
+    fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+    name = str(fn.get("name") or "").strip()
+    raw_args = fn.get("arguments", "")
+    parsed: dict[str, Any] = {}
+    if isinstance(raw_args, dict):
+        parsed = raw_args
+        canon = json.dumps(parsed, sort_keys=True, ensure_ascii=False, default=str)
+    elif isinstance(raw_args, str):
+        s = raw_args.strip()
+        if s.startswith("{"):
+            try:
+                obj = json.loads(s)
+                if isinstance(obj, dict):
+                    parsed = obj
+                    canon = json.dumps(parsed, sort_keys=True, ensure_ascii=False, default=str)
+                else:
+                    canon = s
+            except Exception:
+                canon = s
+        else:
+            canon = s
+    else:
+        canon = str(raw_args)
+    return name, canon, parsed
+
+
+def _extract_error_signature(raw_text: str) -> str:
+    """Extract concise deterministic failure signature from a tool output (empty if non-failing)."""
+    if not raw_text or not _tool_output_has_failure(raw_text):
+        return ""
+    ec_str, _, stderr = _extract_structured_tool_fields(raw_text)
+    sig_line = ""
+    for ln in (stderr or raw_text).splitlines():
+        if _ERROR_LINE_RE.search(ln):
+            sig_line = ln.strip()[:120]
+            break
+    return f"ec={ec_str or '?'}|{sig_line or raw_text.strip()[:120]}"
+
+
+def build_deterministic_evidence_pin(
+    prefix_messages: list[dict[str, Any]],
+    *,
+    watermark_idx: int,
+    max_chars: int = 1_600,
+) -> str:
+    """Build a deterministic L3 Structured Evidence Pin strictly from `messages[:watermark_idx]`.
+
+    Guarantees:
+      - Zero timestamps, zero randomness, zero access to anything at or after `watermark_idx`.
+      - Purely task-agnostic software-engineering working memory: files edited, files inspected,
+        last pre-watermark verification status, and repeated failing signatures already disproved.
+    """
+    files_edited: list[str] = []
+    seen_edited: set[str] = set()
+    files_read: list[str] = []
+    seen_read: set[str] = set()
+    fail_sig_counts: dict[str, int] = {}
+    fail_sig_order: list[str] = []
+    last_verify_status = ""
+    assist_turns = 0
+    tool_msgs = 0
+
+    for m in prefix_messages:
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role")
+        if role == "assistant":
+            tcs = m.get("tool_calls") or []
+            if tcs:
+                assist_turns += 1
+            for tc in tcs:
+                if not isinstance(tc, dict):
+                    continue
+                tname, canon_args, parsed = _canonical_tool_call(tc)
+                cand_paths: list[str] = []
+                for pk in ("path", "file", "file_path", "filename", "target"):
+                    pv = parsed.get(pk)
+                    if isinstance(pv, str) and pv.strip():
+                        cand_paths.append(pv.strip())
+                if not cand_paths:
+                    cand_paths = [pm.group(0) for pm in _FILE_PATH_RE.finditer(canon_args[:1000])]
+                is_edit = bool(_EDIT_TOOL_NAME_RE.search(tname) or _SHELL_EDIT_CMD_RE.search(canon_args))
+                for p in cand_paths:
+                    if is_edit:
+                        if p not in seen_edited:
+                            seen_edited.add(p)
+                            files_edited.append(p)
+                    else:
+                        if p not in seen_read:
+                            seen_read.add(p)
+                            files_read.append(p)
+        elif role == "tool":
+            tool_msgs += 1
+            txt = _content_to_text(m.get("content"))
+            ec_str, body, _ = _extract_structured_tool_fields(txt)
+            sig = _extract_error_signature(txt)
+            if sig:
+                if sig not in fail_sig_counts:
+                    fail_sig_order.append(sig)
+                    fail_sig_counts[sig] = 0
+                fail_sig_counts[sig] += 1
+                last_verify_status = f"FAIL ({sig[:110]})"
+            elif ec_str == "0":
+                first_line = next((ln.strip()[:100] for ln in body.splitlines() if ln.strip()), "ok")
+                last_verify_status = f"PASS (ec=0: {first_line})"
+
+    if assist_turns == 0 and tool_msgs == 0:
+        return ""
+
+    lines = [f"[evidence_pin wm={watermark_idx} turns={assist_turns} tool_msgs={tool_msgs}]"]
+    if files_edited:
+        lines.append("files_edited: " + ", ".join(files_edited[:10]))
+    if files_read:
+        read_only = [p for p in files_read if p not in seen_edited]
+        if read_only:
+            lines.append("files_inspected: " + ", ".join(read_only[:10]))
+    if last_verify_status:
+        lines.append(f"last_pre_watermark_status: {last_verify_status}")
+    repeated_fails = [s for s in fail_sig_order if fail_sig_counts.get(s, 0) >= 2]
+    if repeated_fails:
+        lines.append("falsified_repeated_errors:")
+        for s in repeated_fails[-4:]:
+            lines.append(f"  - ({fail_sig_counts[s]}x) {s[:110]}")
+    lines.append("[/evidence_pin]")
+
+    block = "\n".join(lines)
+    if len(block) > max_chars:
+        block = block[: max(128, max_chars - 24)] + "\n...[/evidence_pin]"
+    return block
+
+
+def extract_agent_behavioral_signals(messages: list[dict[str, Any]], *, oversized_chars: int = 12_000) -> dict[str, Any]:
+    """Compute judge-independent SearchEvo L4/L3/L2 behavioral signals directly from a transcript."""
+    tool_calls_total = 0
+    tool_error_count = 0
+    tool_msgs_count = 0
+    read_calls_total = 0
+    duplicate_read_count = 0
+    cmd_calls_total = 0
+    redundant_command_count = 0
+    oversized_output_count = 0
+    tool_out_chars: list[int] = []
+    total_reasoning_chars = 0
+    max_single_reasoning_chars = 0
+
+    # Track reads and commands since last file modification
+    seen_reads_since_edit: set[tuple[str, str]] = set()
+    seen_cmds_since_edit: set[tuple[str, str]] = set()
+    last_call_sig: tuple[str, str] | None = None
+    cur_dup_streak = 0
+    max_dup_streak = 0
+    cur_edit_no_test = 0
+    max_edit_no_test = 0
+
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role")
+        if role == "assistant":
+            rc = m.get("reasoning_content") or m.get("reasoning")
+            if isinstance(rc, str) and rc:
+                total_reasoning_chars += len(rc)
+                max_single_reasoning_chars = max(max_single_reasoning_chars, len(rc))
+            tcs = m.get("tool_calls") or []
+            if not tcs:
+                continue
+            turn_edited = False
+            turn_verified = False
+            for tc in tcs:
+                if not isinstance(tc, dict):
+                    continue
+                tool_calls_total += 1
+                tname, canon_args, _ = _canonical_tool_call(tc)
+                sig = (tname, canon_args)
+                is_edit = bool(_EDIT_TOOL_NAME_RE.search(tname) or _SHELL_EDIT_CMD_RE.search(canon_args))
+                is_read = bool(_READ_TOOL_NAME_RE.search(tname)) and not is_edit
+                is_verify = bool(_VERIFY_TOOL_NAME_RE.search(tname)) and not is_edit
+
+                if is_edit:
+                    turn_edited = True
+                    seen_reads_since_edit.clear()
+                    seen_cmds_since_edit.clear()
+                elif is_read:
+                    read_calls_total += 1
+                    if sig in seen_reads_since_edit:
+                        duplicate_read_count += 1
+                    else:
+                        seen_reads_since_edit.add(sig)
+                elif is_verify:
+                    turn_verified = True
+                    cmd_calls_total += 1
+                    if sig in seen_cmds_since_edit:
+                        redundant_command_count += 1
+                    else:
+                        seen_cmds_since_edit.add(sig)
+
+                if sig == last_call_sig and not is_edit:
+                    cur_dup_streak += 1
+                else:
+                    cur_dup_streak = 1
+                last_call_sig = sig
+                max_dup_streak = max(max_dup_streak, cur_dup_streak)
+
+            if turn_edited and not turn_verified:
+                cur_edit_no_test += 1
+                max_edit_no_test = max(max_edit_no_test, cur_edit_no_test)
+            elif turn_verified:
+                cur_edit_no_test = 0
+        elif role == "tool":
+            tool_msgs_count += 1
+            txt = _content_to_text(m.get("content"))
+            n_ch = len(txt)
+            tool_out_chars.append(n_ch)
+            if n_ch > oversized_chars:
+                oversized_output_count += 1
+            if _tool_output_has_failure(txt):
+                tool_error_count += 1
+
+    retry_info = detect_retry_loop(messages)
+    pre_exit = assess_pre_exit_verification(messages)
+    return {
+        "l4": {
+            "tool_calls_total": tool_calls_total,
+            "tool_msgs_count": tool_msgs_count,
+            "tool_error_count": tool_error_count,
+            "tool_error_rate": round(tool_error_count / max(1, tool_msgs_count), 4),
+            "read_calls_total": read_calls_total,
+            "duplicate_read_count": duplicate_read_count,
+            "duplicate_read_ratio": round(duplicate_read_count / max(1, read_calls_total), 4),
+            "cmd_calls_total": cmd_calls_total,
+            "redundant_command_count": redundant_command_count,
+            "redundant_command_ratio": round(redundant_command_count / max(1, cmd_calls_total), 4),
+            "oversized_output_count": oversized_output_count,
+            "avg_tool_output_chars": round(sum(tool_out_chars) / max(1, len(tool_out_chars)), 1),
+            "max_tool_output_chars": max(tool_out_chars, default=0),
+        },
+        "l3": {
+            "est_prompt_tokens": estimate_messages_tokens(messages),
+            "total_reasoning_chars": total_reasoning_chars,
+            "max_single_reasoning_chars": max_single_reasoning_chars,
+            "tool_messages_count": tool_msgs_count,
+        },
+        "l2": {
+            "retry_loop": retry_info,
+            "duplicate_call_streak": max_dup_streak,
+            "current_duplicate_streak": cur_dup_streak,
+            "edit_without_test_streak": max_edit_no_test,
+            "current_edit_without_test_streak": cur_edit_no_test,
+            "pre_exit": pre_exit,
+        },
+    }
+
+
+def is_anti_thrash_requested(
+    payload: dict[str, Any],
+    headers: Any = None,
+    *,
+    default_enabled: bool = False,
+) -> bool:
+    """Check explicit opt-in body field or HTTP header for L2 Anti-Thrash loop control."""
+    body_val = payload.get("anti_thrash")
+    if isinstance(body_val, bool):
+        return body_val
+    if isinstance(body_val, str):
+        low = body_val.strip().lower()
+        if low in ("1", "true", "yes", "on"):
+            return True
+        if low in ("0", "false", "no", "off"):
+            return False
+    if headers is not None:
+        hval = headers.get("X-Qwen4-Anti-Thrash") or headers.get("x-qwen4-anti-thrash")
+        if hval is not None:
+            low = str(hval).strip().lower()
+            if low in ("1", "true", "yes", "on"):
+                return True
+            if low in ("0", "false", "no", "off"):
+                return False
+    return bool(default_enabled)
+
+
+def assess_anti_thrash(
+    messages: list[dict[str, Any]],
+    *,
+    retry_threshold: int = 3,
+    dup_call_threshold: int = 2,
+    edit_no_test_threshold: int = 4,
+) -> dict[str, Any]:
+    """Detect active dead-end spin loops or blind edit streaks from recent transcript turns."""
+    signals = extract_agent_behavioral_signals(messages)
+    l2 = signals["l2"]
+    retry = l2["retry_loop"]
+    reasons: list[str] = []
+    sig_key = ""
+
+    if retry.get("detected") and int(retry.get("repeat_count", 0)) >= retry_threshold:
+        reasons.append("repeated_failure_signature")
+        sig_key = f"fail:{retry.get('signature', '')[:80]}"
+
+    # Check if the trailing tool calls repeated the exact same call without intervening edits
+    if int(l2.get("current_duplicate_streak", 0)) >= dup_call_threshold:
+        # Confirm latest tool result was a failure or redundant read
+        last_tool_txt = ""
+        for m in reversed(messages):
+            if isinstance(m, dict) and m.get("role") == "tool":
+                last_tool_txt = _content_to_text(m.get("content"))
+                break
+        if _tool_output_has_failure(last_tool_txt) or int(l2.get("current_duplicate_streak", 0)) >= dup_call_threshold + 1:
+            reasons.append("duplicate_tool_call_streak")
+            if not sig_key:
+                # Key on the repeated assistant call
+                for m in reversed(messages):
+                    if isinstance(m, dict) and m.get("role") == "assistant" and m.get("tool_calls"):
+                        tn, ca, _ = _canonical_tool_call(m["tool_calls"][-1])
+                        sig_key = f"dup:{tn}:{hashlib.sha256(ca.encode('utf-8', 'ignore')).hexdigest()[:12]}"
+                        break
+
+    if int(l2.get("current_edit_without_test_streak", 0)) >= edit_no_test_threshold:
+        reasons.append("edit_without_test_streak")
+        if not sig_key:
+            sig_key = f"edittest:{len(messages) // 8}"
+
+    return {
+        "should_redirect": bool(reasons),
+        "reasons": reasons,
+        "signature_key": sig_key,
+        "retry_loop": retry,
+        "current_duplicate_streak": l2["current_duplicate_streak"],
+        "current_edit_without_test_streak": l2["current_edit_without_test_streak"],
+    }
+
+
+def build_anti_thrash_prompt(assessment: dict[str, Any]) -> str:
+    """Build a strictly task-agnostic L2 loop-control redirect prompt."""
+    notes: list[str] = []
+    reasons = set(assessment.get("reasons") or [])
+    if "repeated_failure_signature" in reasons:
+        notes.append(
+            "The same failure signature has repeated across recent attempts. Stop retrying the same approach; "
+            "formulate a genuinely new root-cause hypothesis and inspect the exact failing code path or inputs directly."
+        )
+    if "duplicate_tool_call_streak" in reasons:
+        notes.append(
+            "You repeated an identical tool call without modifying state. Use the evidence already retrieved "
+            "and take a distinct investigative or corrective step instead of repeating the same call."
+        )
+    if "edit_without_test_streak" in reasons:
+        notes.append(
+            "You made several consecutive file edits without running verification. Run the relevant test or "
+            "verification command now to ground your next decision in observed output."
+        )
+    if not notes:
+        notes.append("Avoid repeating unproductive steps; verify your hypothesis directly with minimal tool calls.")
+    return "Loop-control check: " + " ".join(notes)

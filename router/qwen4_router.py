@@ -24,6 +24,7 @@ import doctest
 import hashlib
 import http.client
 import json
+import math
 import os
 import queue
 import re
@@ -1676,7 +1677,12 @@ try:
             except Exception:
                 _min_p, _max_p = 1, 1
             if _min_p <= 1 <= _max_p:
-                _ret = _fn(_inp)
+                _prev_in = sys.stdin
+                sys.stdin = io.StringIO("")
+                try:
+                    _ret = _fn(_inp)
+                finally:
+                    sys.stdin = _prev_in
             elif _min_p == 0:
                 _ret = _fn()
             else:
@@ -3022,6 +3028,7 @@ def _normalize_backend_body(payload: dict[str, Any]) -> dict[str, Any]:
     clean.pop("best_of_n", None)
     clean.pop("compact_context", None)
     clean.pop("verify_before_exit", None)
+    clean.pop("anti_thrash", None)
     clean["model"] = BACKEND_MODEL_NAME
     return clean
 
@@ -3736,7 +3743,8 @@ def _synthesize_and_run_competitive_stress_test(
                     "1. `def brute(inp: str) -> str:` — a dead-simple, obviously-correct brute-force solver for SMALL inputs "
                     "(e.g., N <= 8) returning the exact output string.\n"
                     "2. `def gen_small() -> list[str]:` — returns 15 to 20 diverse small valid input strings "
-                    "(minimum N, boundary/degenerate cases, all-equal, sorted/reverse, random small cases using `random.Random(42)`).\n"
+                    "(explicitly including minimum/zero-valued boundary parameters allowed by constraints, e.g. 0 or 1, "
+                    "degenerate/empty counts, all-equal, sorted/reverse, and random small cases using `random.Random(42)`).\n"
                     "3. `def gen_large() -> str:` — returns ONE valid large input string respecting the problem's stated "
                     "constraints (capped at <=120KB text) to detect O(N^2) TLE, RecursionError, or MemoryError.\n"
                     "If multiple valid outputs exist for the same input, ALSO define `def check_valid(inp: str, out: str) -> bool:`.\n"
@@ -4326,7 +4334,7 @@ def _build_pass2_body(
             if p1_code_failed or ast_issues:
                 p2_effort = "high"
                 body["temperature"] = 0.55 if not (code_verify and code_verify.self_contained_issues and code_verify.passed == code_verify.total) else 0.0
-                target_max = min(orig_max, 18432 if orig_max >= 32768 else 14336)
+                target_max = min(orig_max, 20480 if orig_max >= 49152 else (18432 if orig_max >= 32768 else 14336))
                 if budget_cap is not None:
                     target_max = min(target_max, budget_cap)
                 body["reasoning_budget_tokens"] = max(1024, target_max - 4096)
@@ -4384,17 +4392,17 @@ def _build_pass1_body(orig_payload: dict[str, Any]) -> dict[str, Any]:
             p1_body["reasoning_effort"] = p1_eff
             p1_body["chat_template_kwargs"] = {**orig_ctk, "enable_thinking": True, "reasoning_effort": p1_eff}
             p1_body["max_tokens"] = max(orig_max, 4096)
-            # For 64K `-r5` algorithmic/stdin-stdout problems with executable sample tests, allocate the golden
-            # 26K reasoning + 4K answer-room (30.7K total) envelope to Attempt 1 (matching Basalt's 4096
-            # answer-room so long code never truncates) while leaving >=31K inside the 64K total-token cap!
+            # For 64K `-r5` algorithmic/stdin-stdout problems with executable sample tests, give Attempt 1 a full
+            # 44K reasoning + 4K answer-room (48K total) envelope so deep proofs finish unimpeded just like d=1,
+            # while ALWAYS reserving >=14K headroom inside the 64K total-token cap for repair + stress-testing!
             if is_r5_requested(orig_payload, None) and orig_max >= 49152:
                 utxt = extract_user_text(orig_payload)
                 has_comp_tests = bool(extract_prompt_io_examples(utxt)) or (
                     bool(extract_prompt_assert_tests(utxt)) and bool(HARD_REASONING_RE.search(utxt) or "## Test Cases:" in utxt)
                 )
                 if has_comp_tests:
-                    p1_body["reasoning_budget_tokens"] = 26624
-                    p1_body["max_tokens"] = 30720
+                    p1_body["reasoning_budget_tokens"] = 44032
+                    p1_body["max_tokens"] = 48128
         else:
             p1_body["reasoning_effort"] = "medium"
             p1_body["chat_template_kwargs"] = {**orig_ctk, "enable_thinking": True, "reasoning_effort": "medium"}
@@ -4628,8 +4636,8 @@ def _run_r5_bounded_verification(
 
         # Allocate paced per-attempt budget (preserving >=4K answer room!) strictly inside caller's total-token cap!
         if orig_max >= 49152:
-            plan_caps = {2: 12288, 3: 16384, 4: 12288, 5: 10240}
-            cap_for_attempt = min(rem, plan_caps.get(attempt, 10240))
+            plan_caps = {2: 18432, 3: 24576, 4: 18432, 5: 14336}
+            cap_for_attempt = min(rem, plan_caps.get(attempt, 14336))
         elif orig_max >= 32768:
             cap_for_attempt = min(rem, 10240 if attempt <= 3 else 8192)
         elif orig_max >= 16384:
@@ -5226,7 +5234,7 @@ def make_handler(router: SparkClusterRouter):
             if clen < 0:
                 self._send_json(400, {"error": "invalid Content-Length"})
                 return
-            raw_body = self.rfile.read(clen) if clen > 0 else b"{}"
+            raw_body = self.rfile.read(clen) if clen > 0 else b""
 
             if req_path == "/v1/dream/reload":
                 res = router.reload_dream_state()
@@ -5235,6 +5243,10 @@ def make_handler(router: SparkClusterRouter):
 
             if req_path not in ("/v1/chat/completions", "/v1/completions", "/v1/messages"):
                 self._send_json(404, {"error": f"unsupported endpoint: {req_path}"})
+                return
+
+            if not raw_body:
+                self._send_json(400, {"error": "empty request body"})
                 return
 
             try:
@@ -5246,9 +5258,33 @@ def make_handler(router: SparkClusterRouter):
                 self._send_json(400, {"error": "JSON body must be an object"})
                 return
             msgs = payload.get("messages")
-            if msgs is not None:
+            if req_path in ("/v1/chat/completions", "/v1/messages"):
+                if not isinstance(msgs, list) or len(msgs) == 0 or any(not isinstance(m, dict) for m in msgs):
+                    self._send_json(400, {"error": "messages must be a non-empty list of objects"})
+                    return
+            elif msgs is not None:
                 if not isinstance(msgs, list) or any(not isinstance(m, dict) for m in msgs):
                     self._send_json(400, {"error": "messages must be a list of objects"})
+                    return
+            if req_path == "/v1/completions" and payload.get("prompt") is None:
+                self._send_json(400, {"error": "prompt is required"})
+                return
+            for mt_key in ("max_tokens", "max_completion_tokens"):
+                mt_val = payload.get(mt_key)
+                if mt_val is not None:
+                    if isinstance(mt_val, bool) or not isinstance(mt_val, int) or mt_val < 1 or mt_val > 1048576:
+                        self._send_json(400, {"error": f"{mt_key} must be an integer between 1 and 1048576"})
+                        return
+            temp_val = payload.get("temperature")
+            if temp_val is not None:
+                if (
+                    isinstance(temp_val, bool)
+                    or not isinstance(temp_val, (int, float))
+                    or not math.isfinite(float(temp_val))
+                    or float(temp_val) < 0.0
+                    or float(temp_val) > 2.0
+                ):
+                    self._send_json(400, {"error": "temperature must be a finite number between 0 and 2"})
                     return
 
             # Strictly opt-in lossless epoch-watermark context compaction (OFF by default)

@@ -902,6 +902,31 @@ class TestBest4AndAutoHttpIntegration(unittest.TestCase):
         self.assertEqual(out_u["qwen4_best_of_n"]["consensus"], "mcq:D")
         self.assertTrue(all(b.inflight == 0 for b in router.backends))
 
+    def test_w25_r5_adaptive_64k_envelope_and_func_arg_stdin_isolation(self):
+        comp_prompt = (
+            "Solve competitive programming task.\n"
+            "## Test Cases:\n```python\nassert solution('2 3\\n') == '5\\n'\n```\n"
+        )
+        p1 = R._build_pass1_body({
+            "model": "qwen4-35b-a3b-r5",
+            "reasoning_effort": "xhigh",
+            "max_tokens": 65536,
+            "messages": [{"role": "user", "content": comp_prompt}],
+        })
+        self.assertEqual(p1["reasoning_budget_tokens"], 44032)
+        self.assertEqual(p1["max_tokens"], 48128)
+
+        # In stdin_stdout mode, a function accepting an explicit arg `solution(s)` that ignores `s` and reads
+        # `sys.stdin` MUST fail (empty stdin guard) instead of accidentally passing!
+        io_prompt = "Read two ints.\n\nSample Input 1:\n3 7\nSample Output 1:\n10\n"
+        bad_arg_stdin = (
+            "```python\nimport sys\n"
+            "def solution(s):\n    a, b = map(int, sys.stdin.read().split())\n    return str(a + b)\n```"
+        )
+        vr_bad = R.verify_python_candidate(io_prompt, bad_arg_stdin)
+        self.assertTrue(vr_bad.ran)
+        self.assertEqual((vr_bad.passed, vr_bad.total), (0, 1))
+
     def test_router_source_opsec_and_zero_benchmark_contamination(self):
         src = (ROOT / "router" / "qwen4_router.py").read_text(encoding="utf-8")
         self.assertEqual(audit_opsec(src), [], "OpSec check failed on router/qwen4_router.py")

@@ -1,0 +1,60 @@
+{
+  "best_gen_id": "se-g6",
+  "best_config_hash": "870b3e4136c72b27",
+  "best_harness": {
+    "name": "g6_l1_hypothesis_first",
+    "l4": {
+      "output_guard_chars": 0,
+      "enable_batch_read": true,
+      "enable_grep_tool": true,
+      "preserve_exact_tracebacks": true,
+      "max_file_read_lines": 250
+    },
+    "l3": {
+      "compact_context": false,
+      "trigger_tokens": 64000,
+      "trigger_tool_msgs": 16,
+      "keep_recent_turns": 8,
+      "max_old_tool_chars": 1200,
+      "enable_evidence_pin": false,
+      "evidence_pin_max_chars": 1600,
+      "preserve_recent_failure_tools": 2
+    },
+    "l2": {
+      "anti_thrash": false,
+      "anti_thrash_retry_threshold": 2,
+      "anti_thrash_dup_threshold": 2,
+      "anti_thrash_max_redirects": 3,
+      "verify_before_exit": false,
+      "verify_min_turns": 2,
+      "max_turns": 24
+    },
+    "l1": {
+      "strategy": "hypothesis_first",
+      "reasoning_effort": "low"
+    }
+  },
+  "best_metrics": {
+    "tasks_total": 20,
+    "tasks_valid": 20,
+    "tasks_passed": 20,
+    "infra_errors": 0,
+    "pass_rate": 1.0,
+    "avg_tool_calls": 6.05,
+    "avg_completion_tokens": 1926.7,
+    "avg_wall_s": 39.46,
+    "tool_error_rate": 0.2125,
+    "duplicate_read_ratio": 0.0,
+    "redundant_command_ratio": 0.0,
+    "oversized_output_rate": 0.25,
+    "retry_loop_rate": 0.05,
+    "edit_without_test_rate": 0.0,
+    "premature_exit_rate": 0.0,
+    "unit_tests_ok": true,
+    "integrity_ok": true
+  },
+  "vulcan_proxy_flags": [
+    "--reasoning-effort",
+    "low"
+  ]
+}

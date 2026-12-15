@@ -34,8 +34,12 @@ if str(_REPO_ROOT / "router") not in sys.path:
 from context_compaction import (  # noqa: E402
     CompactionConfig,
     CompactionTracker,
+    assess_anti_thrash,
     assess_pre_exit_verification,
+    build_anti_thrash_prompt,
     build_pre_exit_verification_prompt,
+    extract_agent_behavioral_signals,
+    is_anti_thrash_requested,
     is_compaction_requested,
     is_pre_exit_verify_requested,
 )
@@ -86,8 +90,25 @@ class ReasoningCache:
             "rc_missed": 0,
             "pre_exit_nudges": 0,
             "pre_exit_resumed": 0,
+            "anti_thrash_redirects": 0,
+            "anti_thrash_signals_seen": 0,
+            "l4_oversized_outputs": 0,
         }
         self._pre_exit_nudged: set[str] = set()
+        self._anti_thrash_seen: dict[str, set[str]] = {}
+
+    def try_claim_anti_thrash(self, cid: str, sig_key: str, *, max_per_conv: int = 3) -> bool:
+        """Atomically claim a single L2 anti-thrash redirect for `(cid, sig_key)`, capped per conversation."""
+        if not cid or not sig_key:
+            return False
+        with self._lock:
+            self.stats["anti_thrash_signals_seen"] += 1
+            seen = self._anti_thrash_seen.setdefault(cid, set())
+            if sig_key in seen or len(seen) >= max_per_conv:
+                return False
+            seen.add(sig_key)
+            self.stats["anti_thrash_redirects"] += 1
+            return True
 
     def try_claim_pre_exit_nudge(self, cid: str) -> bool:
         """Atomically claim the single allowed pre-exit verification nudge for conversation `cid`."""
@@ -179,6 +200,32 @@ class ReasoningCache:
         return len(rc)
 
 
+_L1_STRATEGY_NOTES: dict[str, str] = {
+    "hypothesis_first": (
+        "Engineering discipline: Before editing any file, inspect the relevant files and failing output once, "
+        "form one explicit root-cause hypothesis, apply a minimal targeted fix, and run verification immediately."
+    ),
+    "edge_case_audit": (
+        "Verification discipline: Inspect all related modules first, form a root-cause hypothesis, apply a clean fix, "
+        "then explicitly check boundary inputs, empty/zero/negative edge cases, error paths, and full spec compliance "
+        "before returning your final response."
+    ),
+}
+
+
+def _apply_l1_strategy_note(messages: list[dict[str, Any]], strategy: str | None) -> list[dict[str, Any]]:
+    """Deterministically append an opt-in general SearchEvo L1 note to the system prompt (KV-prefix-safe)."""
+    note = _L1_STRATEGY_NOTES.get((strategy or "").strip().lower())
+    if not note or not messages:
+        return messages
+    out = [dict(m) if isinstance(m, dict) else m for m in messages]
+    if isinstance(out[0], dict) and out[0].get("role") in ("system", "developer") and isinstance(out[0].get("content"), str):
+        if note not in out[0]["content"]:
+            out[0]["content"] = out[0]["content"].rstrip() + "\n\n" + note
+        return out
+    return [{"role": "system", "content": note}, *out]
+
+
 def make_handler(
     upstream: str,
     cache: ReasoningCache,
@@ -189,6 +236,9 @@ def make_handler(
     verify_before_exit_default: bool = False,
     verify_min_turns: int = 8,
     verify_long_turns: int = 30,
+    anti_thrash_default: bool = False,
+    anti_thrash_max_redirects: int = 3,
+    l1_strategy_default: str | None = None,
     strip_zero_temp: bool = True,
     inject_rc: bool = True,
     timeout_s: float = 1800.0,
@@ -227,7 +277,10 @@ def make_handler(
                             "status": "ok",
                             "upstream": upstream_base,
                             "compact_default": compact_default,
+                            "evidence_pin_default": bool(base_cfg.enable_evidence_pin),
                             "verify_before_exit_default": verify_before_exit_default,
+                            "anti_thrash_default": anti_thrash_default,
+                            "l1_strategy_default": l1_strategy_default,
                             "stats": cache.stats,
                             "compaction_stats": tracker.stats,
                         }
@@ -301,12 +354,16 @@ def make_handler(
             verify_exit_on = is_pre_exit_verify_requested(
                 payload, self.headers, default_enabled=verify_before_exit_default
             )
+            anti_thrash_on = is_anti_thrash_requested(
+                payload, self.headers, default_enabled=anti_thrash_default
+            )
             # If compaction is enabled via proxy default and no per-request dict override was given, use CLI base_cfg
             eff_compact_cfg = (
                 req_cfg if isinstance(payload.get("compact_context"), dict) else base_cfg
             )
             payload.pop("compact_context", None)
             payload.pop("verify_before_exit", None)
+            payload.pop("anti_thrash", None)
 
             messages = payload.get("messages")
             cid = ""
@@ -318,6 +375,7 @@ def make_handler(
             comp_rc = 0
             saved_comp_chars = 0
             epoch_adv = False
+            anti_thrash_tag = ""
 
             if isinstance(messages, list):
                 if inject_rc:
@@ -325,9 +383,12 @@ def make_handler(
                 else:
                     cid = cache.conv_id(messages)
 
+                if l1_strategy_default:
+                    payload["messages"] = _apply_l1_strategy_note(messages, l1_strategy_default)
+
                 if compact_on:
                     cres = tracker.compact(
-                        messages,
+                        payload.get("messages") or messages,
                         eff_compact_cfg,
                         cid=cid,
                         tools=payload.get("tools"),
@@ -339,6 +400,17 @@ def make_handler(
                     epoch_adv = cres.epoch_advanced
                     if cres.compacted:
                         payload["messages"] = cres.messages
+
+                # Opt-in L2 Anti-Thrash loop-control redirect (append-only, KV-hot, bounded per distinct signature)
+                if anti_thrash_on and payload.get("tools"):
+                    thrash = assess_anti_thrash(messages)
+                    if thrash["should_redirect"] and cache.try_claim_anti_thrash(
+                        cid, thrash["signature_key"], max_per_conv=anti_thrash_max_redirects
+                    ):
+                        out_msgs = list(payload.get("messages") or messages)
+                        out_msgs.append({"role": "user", "content": build_anti_thrash_prompt(thrash)})
+                        payload["messages"] = out_msgs
+                        anti_thrash_tag = f" anti_thrash=1({','.join(thrash['reasons'])})"
 
             fwd_bytes = json.dumps(payload).encode("utf-8")
             fwd_headers = {"Content-Type": "application/json"}
@@ -456,7 +528,7 @@ def make_handler(
                 f"[proxy] cid={cid} idx={assistant_idx:3d} prefix_drop={int(stripped_prefix)} "
                 f"temp0_drop={int(temp_stripped)} rc_inj={injected}/{eligible} rc_save={saved_chars} "
                 f"pt={pt} cached={cached_tok} ct={ct_tok} tools={ntools} fin={finish}"
-                f"{comp_tag}{pre_exit_tag} dt={time.monotonic()-t0:.1f}s",
+                f"{comp_tag}{anti_thrash_tag}{pre_exit_tag} dt={time.monotonic()-t0:.1f}s",
                 flush=True,
             )
             self._send_json(status, resp_bytes, ct)
@@ -484,6 +556,23 @@ def main() -> int:
     ap.add_argument("--compact-keep-turns", type=int, default=25)
     ap.add_argument("--compact-max-tool-chars", type=int, default=1_200)
     ap.add_argument(
+        "--evidence-pin",
+        action="store_true",
+        help="Opt-in L3 deterministic Evidence Pin attached at compaction watermark rollover (preserves KV prefix)",
+    )
+    ap.add_argument(
+        "--anti-thrash",
+        action="store_true",
+        help="Opt-in L2 anti-thrash loop-control redirect on repeated failing signatures/duplicate spin calls",
+    )
+    ap.add_argument("--anti-thrash-max-redirects", type=int, default=3)
+    ap.add_argument(
+        "--l1-strategy",
+        default=None,
+        choices=["hypothesis_first", "edge_case_audit"],
+        help="Opt-in SearchEvo L1 general engineering discipline appended deterministically to system prompt",
+    )
+    ap.add_argument(
         "--verify-before-exit",
         action="store_true",
         help="Opt-in general pre-exit self-verification check (max 1 KV-hot nudge per conversation)",
@@ -499,6 +588,7 @@ def main() -> int:
         trigger_tool_msgs=args.compact_trigger_tool_msgs,
         keep_recent_turns=args.compact_keep_turns,
         max_old_tool_chars=args.compact_max_tool_chars,
+        enable_evidence_pin=args.evidence_pin,
     )
     handler = make_handler(
         args.upstream,
@@ -509,6 +599,9 @@ def main() -> int:
         verify_before_exit_default=args.verify_before_exit,
         verify_min_turns=args.verify_min_turns,
         verify_long_turns=args.verify_long_turns,
+        anti_thrash_default=args.anti_thrash,
+        anti_thrash_max_redirects=args.anti_thrash_max_redirects,
+        l1_strategy_default=args.l1_strategy,
         strip_zero_temp=not args.no_strip_zero_temp,
         inject_rc=not args.no_inject_rc,
         timeout_s=args.timeout,
@@ -525,7 +618,8 @@ def main() -> int:
         f"[proxy] listening on http://{args.host}:{args.port} -> {normalize_upstream(args.upstream)} "
         f"(strip_zero_temp={not args.no_strip_zero_temp}, inject_rc={not args.no_inject_rc}, "
         f"reasoning_effort={normalize_effort(args.reasoning_effort)}, compact_context={args.compact_context}, "
-        f"verify_before_exit={args.verify_before_exit})",
+        f"evidence_pin={args.evidence_pin}, anti_thrash={args.anti_thrash}, "
+        f"l1_strategy={args.l1_strategy}, verify_before_exit={args.verify_before_exit})",
         flush=True,
     )
     try:
